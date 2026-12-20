@@ -329,23 +329,34 @@ size_t native_act_stride() {
     return (n + 63) / 64 * 64;
 }
 
+#if defined(BASALT_ARCH_X86)
+void quantize_q8_0_avx512(const float* x, void* dst, int64_t k);
+#endif
+
 namespace {
 
 void quantize_act(int act_type, const float* x, void* dst, int64_t n) {
     if constexpr (platform::kArm64) {   // every activation format through the NEON build's quantizer
         traits(act_type)->from_float(x, dst, n);
         return;
-    }
-    static const bool avx512 = cpu_avx512_ok();
-    if (act_type == GGML_TYPE_Q8_K) {   // ggml's reference quantizer is scalar
-        if (avx512) {
-            quantize_q8_K_avx512(x, dst, n);
+    } else {
+        static const bool avx512 = cpu_avx512_ok();
+        if (act_type == GGML_TYPE_Q8_K) {   // ggml's reference quantizer is scalar
+            if (avx512) {
+                quantize_q8_K_avx512(x, dst, n);
+                return;
+            }
+            quantize_q8_K_avx2(x, dst, n);   // the engine runs on AVX2 CPUs at least
             return;
         }
-        quantize_q8_K_avx2(x, dst, n);   // the engine runs on AVX2 CPUs at least
-        return;
+#if defined(BASALT_ARCH_X86)
+        if (act_type == GGML_TYPE_Q8_0 && avx512 && n > 0 && n % ggml_blck_size(GGML_TYPE_Q8_0) == 0) {
+            quantize_q8_0_avx512(x, dst, n);
+            return;
+        }
+#endif
+        traits(act_type)->from_float(x, dst, n);
     }
-    traits(act_type)->from_float(x, dst, n);
 }
 
 }  // namespace

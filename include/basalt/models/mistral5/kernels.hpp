@@ -128,6 +128,13 @@ void peer_return(const PeerChain& c, const float* out, float* rows, size_t bytes
 void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* x, int width, int layer,
               float* x_m, int32_t* ids_m, MoeBell* bell, uint32_t* seq, void* stream, bool peer_only = false,
               const uint8_t* peer_has = nullptr);
+/// One contiguous weight region to prefetch into L2 while moe_merge_warm waits on the host.
+struct WarmRegion {
+    const void* ptr = nullptr;
+    size_t bytes = 0;
+};
+constexpr int kWarmMaxRegions = 3;   ///< weight regions warmed in one moe_merge_warm call at most
+
 /// Pair p off the card takes row p of `host_rows` (mapped) into row p of `out` once the bell's done matches `seq`; with
 /// `link` (link.has non-null) a pair the peer card computes takes its row from link.rows instead (the peer's flag has been
 /// waited for by peer_wait, which the caller launches first). With
@@ -135,6 +142,11 @@ void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab
 void moe_merge(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* host_rows, float* out,
                int width, MoeBell* bell, const uint32_t* seq, void* stream, const void* warm = nullptr,
                size_t warm_bytes = 0, const PeerLink& link = PeerLink{});
+/// Same as moe_merge, warming up to kWarmMaxRegions weight regions into L2 (capped to fit L2 without self-eviction)
+/// while any pair waits on the host.
+void moe_merge_warm(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* host_rows,
+                    float* out, int width, MoeBell* bell, const uint32_t* seq, void* stream,
+                    const WarmRegion* regions, int n_regions, const PeerLink& link = PeerLink{});
 
 // ---- the gated DeltaProduct ---------------------------------------------------------------------------------------------
 
@@ -243,8 +255,20 @@ struct SdsaCache {
 constexpr int64_t kv_stride(const SdsaCache& c) { return c.cs ? c.cs : (int64_t) kv_row_bytes(c.fmt); }
 constexpr int64_t idx_stride(const SdsaCache& c) { return c.cs ? c.cs : (int64_t) kIdxRowBytes; }
 
+/// A batch window's segment for sparse attention (device memory, one entry per session): rows [row0, row0 + rows)
+/// partition the batch window contiguously and read/write this session's caches at kv + kv_off and idx + idx_off
+/// (both offsets 0 when kv/idx already point to the layer), with cell stride cs and format fmt passed to the launch.
+struct SdsaSeg {
+    uint8_t* kv = nullptr;
+    uint8_t* idx = nullptr;
+    int row0 = 0, rows = 0;
+};
+
 /// The rows' keys and values (k, v: 256 values each at row r * ld) into their positions' cache rows.
 void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c, void* stream);
+/// kv_store over a batch window's `rows` rows, each segment's into its own session's cache (segs[0..nseg), device).
+void kv_store_segs(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, KvFmt fmt, int64_t cs,
+                   const SdsaSeg* segs, int nseg, int64_t kv_off, void* stream);
 
 /// The indexer's inputs of the rows: k = layernorm(kw[r][0..128)) (weights, biases, eps) to the positions' indexer rows;
 /// q (rows of `heads` x kIdxDim, from the q product) rounded per (row, head) to E4M3 with a power-of-two scale into qf
@@ -257,6 +281,10 @@ void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_
 void idx_prepare_e4m3(const float* q, const float* kw, int64_t ld_kw, const float* k_norm, const float* k_bias, float eps,
                       const int32_t* pos, int rows, int heads, float head_scale, const SdsaCache& c, uint8_t* q8, float* qw,
                       void* stream);
+/// idx_prepare_e4m3 over a batch window's `rows` rows, each segment's keys into its own session's indexer cache.
+void idx_prepare_e4m3_segs(const float* q, const float* kw, int64_t ld_kw, const float* k_norm, const float* k_bias,
+                           float eps, const int32_t* pos, int rows, int heads, float head_scale, int64_t cs,
+                           const SdsaSeg* segs, int nseg, int64_t idx_off, uint8_t* q8, float* qw, void* stream);
 /// Each row's scores over keys 0..pos[r]: sum_h qw[r][h] relu(qf[r][h] . key) * key scale, into scores [rows][ld].
 /// Only rows whose pos[r] + 1 exceeds top_k are scored. `max_keys` bounds pos[r] + 1 (the grid).
 void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k, const SdsaCache& c,
@@ -264,11 +292,20 @@ void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, 
 /// Same as idx_scores, reading pre-packed E4M3 query codes q8 [rows][heads][kIdxDim] directly.
 void idx_scores_e4m3(const uint8_t* q8, const float* qw, const int32_t* pos, int rows, int heads, int top_k,
                      const SdsaCache& c, int64_t max_keys, float* scores, int64_t ld, void* stream);
+/// idx_scores_e4m3 over a batch window's segments (segs[0..nseg), device, at most max_seg_rows per segment), writing
+/// row r into scores[(r - score_row0) * ld] (ld >= max_keys). Each segment reads its own session's indexer cache.
+void idx_scores_e4m3_segs(const uint8_t* q8, const float* qw, const int32_t* pos, int heads, int top_k, int64_t cs,
+                          const SdsaSeg* segs, int nseg, int max_seg_rows, int64_t idx_off, int64_t max_keys,
+                          float* scores, int64_t ld, void* stream, int score_row0 = 0);
 /// Each scored row's top_k keys (the larger score first; the lower position wins a tie) into sel [rows][top_k], in
 /// position order; a row with at most top_k keys takes keys 0..pos[r]. `max_keys` bounds pos[r] + 1. A long row among few
 /// is selected in two stages over several blocks, with the same result as one block.
 void idx_topk(const float* scores, int64_t ld, const int32_t* pos, int rows, int top_k, int64_t max_keys, int32_t* sel,
               void* scratch, void* stream);
+/// idx_topk over a batch window's segments (segs[0..nseg), device, partitioning [score_row0, score_row0 + rows)):
+/// selects each scored row's top_k keys from scores[(r - score_row0) * ld] into sel[r * top_k].
+void idx_topk_segs(const float* scores, int64_t ld, const int32_t* pos, int rows, int top_k, int64_t max_keys,
+                   int32_t* sel, void* scratch, const SdsaSeg* segs, int nseg, void* stream, int score_row0 = 0);
 /// Bytes of scratch for idx_topk with at most `rows` rows and `max_keys` keys: the candidates of a long row split over blocks.
 size_t idx_topk_scratch_bytes(int rows, int top_k, int64_t max_keys);
 /// Bytes of attention scratch for `rows` rows attending to at most top_k of at most `max_keys` keys.

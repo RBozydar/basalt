@@ -72,6 +72,7 @@ struct TierExperts::Impl {
     std::vector<int32_t> uniq;           // [pairs] a layer's distinct choices
     std::vector<cpu::ExpertJobMulti> jobs;
     std::vector<int> job_of;
+    std::vector<int> touched;            // distinct experts written into job_of during the current visit
     kernels::NativeExpertLayout layout{};   // the card's experts' kernels, which a second card runs too (same bits)
     std::vector<int32_t> kind;              // [pairs] a visit's pairs the second card computes (2)
     std::thread server;
@@ -132,29 +133,38 @@ struct TierExperts::Impl {
                 return;
             }
         }
-        std::fill(job_of.begin(), job_of.end(), -1);
-        std::fill(quant.begin(), quant.end(), 0);
-        int nj = 0;
-        for (int p = 0; p < n; ++p) {
-            const int e = ids_m[p], r = p / k;
-            if (peer_only || e < 0 || e >= n_expert || on_card[base + e] || on_peer[base + e]) continue;
-            int& j = job_of[(size_t) e];
-            if (j < 0 || jobs[(size_t) j].nt == cpu::MAXT) {
-                j = nj++;
-                jobs[(size_t) j] = cpu::ExpertJobMulti{};
-                jobs[(size_t) j].blob = blob[base + e];
+        if (!peer_only) {
+            int nj = 0, ntouched = 0, nq = 0;
+            int touched_q[kBatchCap];
+            for (int p = 0; p < n; ++p) {
+                const int e = ids_m[p], r = p / k;
+                if (e < 0 || e >= n_expert || on_card[base + e] || on_peer[base + e]) continue;
+                int& j = job_of[(size_t) e];
+                if (j < 0) touched[(size_t) ntouched++] = e;
+                if (j < 0 || jobs[(size_t) j].nt == cpu::MAXT) {
+                    j = nj++;
+                    jobs[(size_t) j] = cpu::ExpertJobMulti{};
+                    jobs[(size_t) j].blob = blob[base + e];
+                }
+                cpu::ExpertJobMulti& job = jobs[(size_t) j];
+                job.nact[job.nt] = acts + (size_t) r * cpu::kNativeActBytes;
+                job.out[job.nt++] = out_m + (size_t) p * width;
+                if (!quant[(size_t) r]) {
+                    quant[(size_t) r] = 1;
+                    touched_q[nq++] = r;
+                }
             }
-            cpu::ExpertJobMulti& job = jobs[(size_t) j];
-            job.nact[job.nt] = acts + (size_t) r * cpu::kNativeActBytes;
-            job.out[job.nt++] = out_m + (size_t) p * width;
-            quant[(size_t) r] = 1;
-        }
-        const cpu::NativeFmt& f = tier->fmt(layer);
-        for (int r = 0; r < rows; ++r)
-            if (quant[(size_t) r]) cpu::native_quant_act(f, x_m + (size_t) r * width, acts + (size_t) r * cpu::kNativeActBytes);
-        if (nj > 0) {
-            tier->pool()->start_split_multi_native(f, jobs.data(), nj);
-            tier->pool()->finish_split_multi_native();
+            for (int i = 0; i < ntouched; ++i) job_of[(size_t) touched[(size_t) i]] = -1;
+            const cpu::NativeFmt& f = tier->fmt(layer);
+            for (int i = 0; i < nq; ++i) {
+                const int r = touched_q[i];
+                quant[(size_t) r] = 0;
+                cpu::native_quant_act(f, x_m + (size_t) r * width, acts + (size_t) r * cpu::kNativeActBytes);
+            }
+            if (nj > 0) {
+                tier->pool()->start_split_multi_native(f, jobs.data(), nj);
+                tier->pool()->finish_split_multi_native();
+            }
         }
         std::string err;
         if (peer_on && !peer->finish(out_m, err)) fail("the second card: " + err);
@@ -296,13 +306,23 @@ struct TierExperts::Impl {
         tier->begin_token(log_rows);
         for (int l = 0; l < learn_layers; ++l) {   // the MTP block's experts move with the main layers' only
             const int32_t* ids = h_log + (size_t) l * pairs;
+            uint64_t seen_bits[8] = {};
+            const bool use_bits = n_expert <= 512;
             int nu = 0;
             for (int i = 0; i < n; ++i) {
                 const int32_t e = ids[i];
                 if (e < 0) continue;
-                bool seen = false;
-                for (int j = 0; j < nu && !seen; ++j) seen = uniq[j] == e;
-                if (!seen) uniq[nu++] = e;
+                if (use_bits && e < n_expert) {
+                    uint64_t& w = seen_bits[e >> 6];
+                    const uint64_t bit = uint64_t{1} << (e & 63);
+                    if (w & bit) continue;
+                    w |= bit;
+                } else {
+                    bool seen = false;
+                    for (int j = 0; j < nu && !seen; ++j) seen = uniq[j] == e;
+                    if (seen) continue;
+                }
+                uniq[nu++] = e;
             }
             if (nu == 0) continue;
             tier->stamps_of(l, uniq.data(), nu, before.data());
@@ -349,6 +369,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     p.blob.assign(tab_n, nullptr);
     p.jobs.resize((size_t) p.pairs);
     p.job_of.assign((size_t) g.n_expert, -1);
+    p.touched.resize((size_t) std::min(p.pairs, g.n_expert));
     p.acts = (uint8_t*) platform::alloc_aligned((size_t) rows_cap * cpu::kNativeActBytes, 64);
     const unsigned mapped = cudaHostAllocMapped | cudaHostAllocPortable;
     if (!p.acts || cudaMalloc(&p.d_tab, 2 * tab_n * sizeof(unsigned long long)) != cudaSuccess ||

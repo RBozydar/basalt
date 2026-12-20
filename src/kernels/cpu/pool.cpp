@@ -461,8 +461,9 @@ void ExpertPool::run_group_task(int g, int i, uint32_t epoch) {
         const int e = i / pg, part = i % pg;
         int lo = 0, hi = 0;
         group_rows(g, G, (int) nfmt_->n_ff, lo, hi);
-        native_gu_range(e, lo + part_row_tail(part, pg, hi - lo, group_tail_),
-                        lo + part_row_tail(part + 1, pg, hi - lo, group_tail_));
+        const int gran = (fused_gu_gran_ == 4 && (hi - lo) % 4 == 0 && pg <= (hi - lo) / 4) ? 4 : 1;
+        native_gu_range(e, lo + part_row_tail(part, pg, (hi - lo) / gran, group_tail_) * gran,
+                        lo + part_row_tail(part + 1, pg, (hi - lo) / gran, group_tail_) * gran);
         FusedExpert& fe = fused_[(size_t) e];
         if (fe.gu_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
             native_quantize(e);
@@ -473,8 +474,9 @@ void ExpertPool::run_group_task(int g, int i, uint32_t epoch) {
     const int k = i - n * pg, e = k / pd, part = k % pd;
     int lo = 0, hi = 0;
     group_rows(g, G, (int) nfmt_->n_embd, lo, hi);
-    const int r0 = lo + part_row_tail(part, pd, hi - lo, group_tail_);
-    const int r1 = lo + part_row_tail(part + 1, pd, hi - lo, group_tail_);
+    const int gran = (fused_d_gran_ == 4 && (hi - lo) % 4 == 0 && pd <= (hi - lo) / 4) ? 4 : 1;
+    const int r0 = lo + part_row_tail(part, pd, (hi - lo) / gran, group_tail_) * gran;
+    const int r1 = lo + part_row_tail(part + 1, pd, (hi - lo) / gran, group_tail_) * gran;
     const NativeFmt& jf = mjobs_[e].fmt ? *mjobs_[e].fmt : *nfmt_;
     if (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0)
         help_until_ready(e, epoch, mjobs_[e].blob + jf.down_off + (size_t) r0 * jf.d_row, (size_t) (r1 - r0) * jf.d_row);
@@ -564,6 +566,7 @@ int ExpertPool::part_row(int part, int parts, int rows) const {
 int ExpertPool::part_row_gran(int part, int parts, int rows, int gran) const {
     if (gran <= 1 || rows % gran != 0) return part_row(part, parts, rows);
     const int nblk = rows / gran;
+    if (gran == 4) return part_row(part, parts, nblk) * 4;
     if (parts >= nblk) return (std::min)(part, nblk) * gran;
     const int tail = (std::min)(fused_tail_, (std::max)(0, parts - 1));
     const int head = parts - tail;
@@ -854,6 +857,16 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
         fused_gu_parts_ = (std::min)(fused_gu_parts_, gu_blks);
         // Keep down-proj at 128-row Hadamard block granularity (<=40 blocks) so E-core stragglers never hold 256-512 rows.
         fused_d_parts_ = d_blks;
+    } else if (cpu_avx512_ok()) {
+        // Align MXFP4 slices to 4 rows so the AVX-512 4-row unroll avoids 1- and 2-row tails.
+        if (f.gu_type == GGML_TYPE_MXFP4 && f.n_ff % 4 == 0) {
+            fused_gu_gran_ = 4;
+            fused_gu_parts_ = (std::min)(fused_gu_parts_, (std::max)(1, (int) f.n_ff / 4));
+        }
+        if (f.d_type == GGML_TYPE_MXFP4 && f.n_embd % 4 == 0) {
+            fused_d_gran_ = 4;
+            fused_d_parts_ = (std::min)(fused_d_parts_, (std::max)(1, (int) f.n_embd / 4));
+        }
     }
     if (nb > 0 && nb * (fused_gu_parts_ + fused_d_parts_) > 0xffff) {
         const int cap = (std::max)(2, 0xffff / nb);

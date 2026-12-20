@@ -101,10 +101,33 @@ __device__ void kv_store_stage(const float* __restrict__ k, const float* __restr
     if (lane == 0) reinterpret_cast<float*>(row + 2 * kSdsaHeadDim)[g] = s;
 }
 
+__device__ __forceinline__ SdsaSeg find_sdsa_seg(const SdsaSeg* __restrict__ segs, int nseg, int r) {
+    if (nseg <= 8) {
+        int k = 0;
+        while (k + 1 < nseg && r >= segs[k + 1].row0) ++k;
+        return segs[k];
+    }
+    int lo = 0, hi = nseg - 1;
+    while (lo < hi) {
+        const int mid = (lo + hi + 1) >> 1;
+        if (r >= segs[mid].row0) lo = mid;
+        else hi = mid - 1;
+    }
+    return segs[lo];
+}
+
 __global__ void kv_store_kernel(const float* __restrict__ k, const float* __restrict__ v, int64_t ld,
                                 const int32_t* __restrict__ pos, uint8_t* __restrict__ cache, int64_t cs, int fmt) {
     bk::pdl_wait();
     kv_store_stage(k, v, ld, pos, cache, cs, fmt);
+}
+
+__global__ void kv_store_segs_kernel(const float* __restrict__ k, const float* __restrict__ v, int64_t ld,
+                                     const int32_t* __restrict__ pos, const SdsaSeg* __restrict__ segs, int nseg,
+                                     int64_t kv_off, int64_t cs, int fmt) {
+    bk::pdl_wait();
+    const SdsaSeg sg = find_sdsa_seg(segs, nseg, (int) blockIdx.x);
+    kv_store_stage(k, v, ld, pos, sg.kv + kv_off, cs, fmt);
 }
 
 // Block per row: warp 0 the key's layernorm and codes, warps 1.. a head's q codes and weight each.
@@ -174,6 +197,16 @@ __global__ void idx_prepare_e4m3_kernel(const float* __restrict__ q, const float
     idx_prepare_stage<true>(q, kw, ld_kw, kn, kb, eps, pos, heads, head_scale, idx, cs, q8, qw);
 }
 
+__global__ void idx_prepare_e4m3_segs_kernel(const float* __restrict__ q, const float* __restrict__ kw, int64_t ld_kw,
+                                             const float* __restrict__ kn, const float* __restrict__ kb, float eps,
+                                             const int32_t* __restrict__ pos, int heads, float head_scale,
+                                             const SdsaSeg* __restrict__ segs, int nseg, int64_t idx_off, int64_t cs,
+                                             uint8_t* __restrict__ q8, float* __restrict__ qw) {
+    bk::pdl_wait();
+    const SdsaSeg sg = find_sdsa_seg(segs, nseg, (int) blockIdx.x);
+    idx_prepare_stage<true>(q, kw, ld_kw, kn, kb, eps, pos, heads, head_scale, sg.idx + idx_off, cs, q8, qw);
+}
+
 __device__ __forceinline__ void mma_e4m3(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
     constexpr unsigned short z = 0;
     asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
@@ -185,81 +218,89 @@ __device__ __forceinline__ void mma_e4m3(float (&c)[4], const uint32_t (&a)[4], 
 
 // ---- indexer scores ---------------------------------------------------------------------------------------------------
 constexpr int kIdxHeads = 4;
-constexpr int kScoreKeys = 128, kScoreWarps = 8, kScoreRows = kScoreWarps * 16 / kIdxHeads;
-constexpr int kScoreLd = kIdxDim + 16;
-
-// A tile's keys are read as 16-byte vectors when 16-byte aligned (pooled KV), else 4-byte words. Every word of a tile
-// is loaded into registers before any is stored to shared memory, so all of a thread's loads are in flight together.
+constexpr int kScoreKeys = 64, kScoreWarps = 8, kScoreRows = kScoreWarps * 16 / kIdxHeads;
 constexpr int kKeyWords = kIdxDim / 4 + 1;
 constexpr int kKeyVecs = kIdxDim / 16;   // 8 uint4s (128 bytes) per key
 template <int kKeys, int kThreads>
 constexpr int kKeyTileLoads = (kKeys * kKeyWords + kThreads - 1) / kThreads;
 
-// The array-reference bounds below are written out: a template-id with two arguments in such a bound is misparsed
-// by both the clang host front end and nvcc's device front end.
-template <int kKeys, int kThreads>
-__device__ __forceinline__ void key_tile_load(uint32_t (&kw)[(kKeys * kKeyWords + kThreads - 1) / kThreads],
-                                              const uint8_t* __restrict__ idx, int64_t cs, int64_t key0, int64_t n) {
-#pragma unroll
-    for (int it = 0; it < kKeyTileLoads<kKeys, kThreads>; ++it) {
-        // The address is clamped into the cache and the word selected afterwards, so no load sits behind a branch.
-        const int i = min(threadIdx.x + it * kThreads, kKeys * kKeyWords - 1), kk = i / kKeyWords, c = i % kKeyWords;
-        const int64_t key = key0 + kk;
-        const uint32_t w = *reinterpret_cast<const uint32_t*>(idx + (size_t) min(key, n - 1) * cs + 4 * c);
-        kw[it] = key < n ? w : 0u;
-    }
+__device__ __forceinline__ unsigned sdsa_smem_addr(const void* p) {
+    return (unsigned) __cvta_generic_to_shared(p);
 }
+__device__ __forceinline__ void sdsa_cp_async16_z(void* dst, const void* src, int src_bytes) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                 ::"r"(sdsa_smem_addr(dst)), "l"(src), "r"(src_bytes) : "memory");
+}
+__device__ __forceinline__ void sdsa_cp_async4_z(void* dst, const void* src, int src_bytes) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n"
+                 ::"r"(sdsa_smem_addr(dst)), "l"(src), "r"(src_bytes) : "memory");
+}
+__device__ __forceinline__ void sdsa_cp_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
+template <int N>
+__device__ __forceinline__ void sdsa_cp_wait() {
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory");
+}
+__device__ __forceinline__ void sdsa_prefetch_l2(const void* p) {
+    asm volatile("prefetch.global.L2 [%0];\n" ::"l"(p));
+}
+// Swizzle a 128-byte row across 16-byte chunks so 8 consecutive rows hit all 32 shared banks without conflict.
+__device__ __forceinline__ int sw128(int row, int byte_off) { return byte_off ^ ((row & 7) << 4); }
 
+// Stage a key tile directly into swizzled shared memory via cp.async (16B .cg when 16B-aligned, 4B .ca otherwise).
+// Out-of-range keys pass src_bytes = 0 so hardware zero-fills shared memory without issuing a global load.
 template <int kKeys, int kThreads>
-__device__ __forceinline__ void key_tile_store(const uint32_t (&kw)[(kKeys * kKeyWords + kThreads - 1) / kThreads],
-                                               uint8_t (*sb)[kScoreLd], float* sks) {
+__device__ __forceinline__ void key_tile_cpasync(bool aligned16, const uint8_t* __restrict__ idx, int64_t cs,
+                                                 int64_t key0, int64_t n, uint8_t (*sb)[kIdxDim], float* sks) {
+    const int tid = (int) threadIdx.x;
+    if (aligned16) {
+        static_assert((kKeys * kKeyVecs) % kThreads == 0 && kKeys <= kThreads);
+        const int c4 = tid & (kKeyVecs - 1);
+        const int kk0 = tid >> 3;
+        constexpr int kKeysPerIter = kThreads / kKeyVecs;
 #pragma unroll
-    for (int it = 0; it < kKeyTileLoads<kKeys, kThreads>; ++it) {
-        const int i = threadIdx.x + it * kThreads, kk = i / kKeyWords, c = i % kKeyWords;
-        if (i < kKeys * kKeyWords) {
-            if (c < kIdxDim / 4) *reinterpret_cast<uint32_t*>(&sb[kk][4 * c]) = kw[it];
-            else sks[kk] = __uint_as_float(kw[it]);
+        for (int it = 0; it < kKeys * kKeyVecs / kThreads; ++it) {
+            const int kk = kk0 + it * kKeysPerIter;
+            const int64_t key = key0 + kk;
+            const int64_t ckey = key < n ? key : (n - 1);
+            sdsa_cp_async16_z(&sb[kk][sw128(kk, c4 * 16)], idx + (size_t) ckey * cs + (size_t) c4 * 16,
+                              key < n ? 16 : 0);
+        }
+        if (tid < kKeys) {
+            const int64_t skey = key0 + tid;
+            const int64_t ckey = skey < n ? skey : (n - 1);
+            sdsa_cp_async4_z(&sks[tid], idx + (size_t) ckey * cs + kIdxDim, skey < n ? 4 : 0);
+        }
+    } else {
+#pragma unroll
+        for (int it = 0; it < kKeyTileLoads<kKeys, kThreads>; ++it) {
+            const int i = tid + it * kThreads;
+            if (i < kKeys * kKeyWords) {
+                const int kk = i / kKeyWords, c = i % kKeyWords;
+                const int64_t key = key0 + kk;
+                const int64_t ckey = key < n ? key : (n - 1);
+                const int sz = key < n ? 4 : 0;
+                if (c < kIdxDim / 4) sdsa_cp_async4_z(&sb[kk][sw128(kk, 4 * c)], idx + (size_t) ckey * cs + 4 * c, sz);
+                else sdsa_cp_async4_z(&sks[kk], idx + (size_t) ckey * cs + kIdxDim, sz);
+            }
         }
     }
 }
 
-template <int kKeys, int kThreads>
-__device__ __forceinline__ void key_tile_load_v4(uint4 (&kv)[kKeys * kKeyVecs / kThreads], float& ks,
-                                                 const uint8_t* __restrict__ idx, int64_t cs, int64_t key0, int64_t n) {
-    static_assert((kKeys * kKeyVecs) % kThreads == 0 && kKeys <= kThreads);
+// Prefetch one 64-key tile's code line (+0) and scale line (+128) into L2 for strided pooled caches.
+template <int kKeys>
+__device__ __forceinline__ void key_tile_prefetch_one(const uint8_t* __restrict__ idx, int64_t cs, int64_t pf_key0,
+                                                      int64_t limit) {
     const int tid = (int) threadIdx.x;
-    const int c4 = tid & (kKeyVecs - 1);
-    const int kk0 = tid >> 3;
-    constexpr int kKeysPerIter = kThreads / kKeyVecs;
-#pragma unroll
-    for (int it = 0; it < kKeys * kKeyVecs / kThreads; ++it) {
-        const int kk = kk0 + it * kKeysPerIter;
-        const int64_t key = key0 + kk;
-        const uint4 v = *reinterpret_cast<const uint4*>(idx + (size_t) min(key, n - 1) * cs + (size_t) c4 * 16);
-        kv[it] = key < n ? v : make_uint4(0u, 0u, 0u, 0u);
+    if (tid < 2 * kKeys) {
+        const int kk = tid & (kKeys - 1);
+        const int byte_off = (tid >= kKeys) ? kIdxDim : 0;
+        const int64_t key = pf_key0 + kk;
+        if (key < limit) sdsa_prefetch_l2(idx + (size_t) key * cs + byte_off);
     }
-    const int64_t skey = key0 + min(tid, kKeys - 1);
-    const float sc = *reinterpret_cast<const float*>(idx + (size_t) min(skey, n - 1) * cs + kIdxDim);
-    ks = (tid < kKeys && skey < n) ? sc : 0.f;
-}
-
-template <int kKeys, int kThreads>
-__device__ __forceinline__ void key_tile_store_v4(const uint4 (&kv)[kKeys * kKeyVecs / kThreads], float ks,
-                                                  uint8_t (*sb)[kScoreLd], float* sks) {
-    const int tid = (int) threadIdx.x;
-    const int c4 = tid & (kKeyVecs - 1);
-    const int kk0 = tid >> 3;
-    constexpr int kKeysPerIter = kThreads / kKeyVecs;
-#pragma unroll
-    for (int it = 0; it < kKeys * kKeyVecs / kThreads; ++it) {
-        const int kk = kk0 + it * kKeysPerIter;
-        *reinterpret_cast<uint4*>(&sb[kk][c4 * 16]) = kv[it];
-    }
-    if (tid < kKeys) sks[tid] = ks;
 }
 
 template <bool Q_E4M3, int kRowsTile, int kThreads>
-__device__ __forceinline__ void q_tile_load(const void* __restrict__ q_ptr, int r0, int rows, uint8_t (*sa)[kScoreLd]) {
+__device__ __forceinline__ void q_tile_load(const void* __restrict__ q_ptr, int r0, int rows, uint8_t (*sa)[kIdxDim]) {
     if constexpr (Q_E4M3) {
         const uint8_t* __restrict__ q8 = static_cast<const uint8_t*>(q_ptr);
         const bool aligned_q = (((uintptr_t) q8) & 15u) == 0u;
@@ -270,7 +311,7 @@ __device__ __forceinline__ void q_tile_load(const void* __restrict__ q_ptr, int 
                 uint4 v = make_uint4(0u, 0u, 0u, 0u);
                 if (r0 + ar / kIdxHeads < rows)
                     v = *reinterpret_cast<const uint4*>(q8 + ((size_t) r0 * kIdxHeads + ar) * kIdxDim + (size_t) c4 * 16);
-                *reinterpret_cast<uint4*>(&sa[ar][c4 * 16]) = v;
+                *reinterpret_cast<uint4*>(&sa[ar][sw128(ar, c4 * 16)]) = v;
             }
         } else {
             for (int i = (int) threadIdx.x; i < kRowsTile * kIdxHeads * (kIdxDim / 4); i += kThreads) {
@@ -280,7 +321,7 @@ __device__ __forceinline__ void q_tile_load(const void* __restrict__ q_ptr, int 
                     const uint8_t* p = q8 + ((size_t) r0 * kIdxHeads + ar) * kIdxDim + 4 * c;
                     w = (uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16) | ((uint32_t) p[3] << 24);
                 }
-                *reinterpret_cast<uint32_t*>(&sa[ar][4 * c]) = w;
+                *reinterpret_cast<uint32_t*>(&sa[ar][sw128(ar, 4 * c)]) = w;
             }
         }
     } else {
@@ -292,7 +333,7 @@ __device__ __forceinline__ void q_tile_load(const void* __restrict__ q_ptr, int 
                 const float4 v = *reinterpret_cast<const float4*>(qf + ((size_t) r0 * kIdxHeads + ar) * kIdxDim + 4 * c);
                 w = float4_to_e4m3x4(v);
             }
-            *reinterpret_cast<uint32_t*>(&sa[ar][4 * c]) = w;
+            *reinterpret_cast<uint32_t*>(&sa[ar][sw128(ar, 4 * c)]) = w;
         }
     }
 }
@@ -300,9 +341,9 @@ __device__ __forceinline__ void q_tile_load(const void* __restrict__ q_ptr, int 
 template <bool Q_E4M3>
 __device__ void idx_scores_wide_stage(const void* __restrict__ q_ptr, const float* __restrict__ qw,
                                       const int32_t* __restrict__ pos, int rows, int top_k,
-                                      const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores, int64_t ld) {
-    const int r0 = blockIdx.y * kScoreRows, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    const int64_t key0 = (int64_t) blockIdx.x * kScoreKeys;
+                                      const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores, int64_t ld,
+                                      int r0, int tpb) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     __shared__ int64_t s_n;
     if (threadIdx.x == 0) {
         int64_t n = 0;
@@ -312,79 +353,115 @@ __device__ void idx_scores_wide_stage(const void* __restrict__ q_ptr, const floa
         }
         s_n = n;
     }
-    __shared__ __align__(16) uint8_t sa[kScoreRows * kIdxHeads][kScoreLd];
-    __shared__ __align__(16) uint8_t sb[kScoreKeys][kScoreLd];
-    __shared__ float sks[kScoreKeys];
+    __shared__ __align__(16) uint8_t sa[kScoreRows * kIdxHeads][kIdxDim];
+    __shared__ __align__(16) uint8_t sb[2][kScoreKeys][kIdxDim];
+    __shared__ float sks[2][kScoreKeys];
     __syncthreads();
-    if (key0 >= s_n) return;
-    if (((((uintptr_t) idx) | (uintptr_t) cs) & 15u) == 0u) {
-        uint4 kv[kScoreKeys * kKeyVecs / (kScoreWarps * 32)];
-        float ks = 0.f;
-        key_tile_load_v4<kScoreKeys, kScoreWarps * 32>(kv, ks, idx, cs, key0, s_n);
-        q_tile_load<Q_E4M3, kScoreRows, kScoreWarps * 32>(q_ptr, r0, rows, sa);
-        key_tile_store_v4<kScoreKeys, kScoreWarps * 32>(kv, ks, sb, sks);
-    } else {
-        uint32_t kw[kKeyTileLoads<kScoreKeys, kScoreWarps * 32>];
-        key_tile_load<kScoreKeys, kScoreWarps * 32>(kw, idx, cs, key0, s_n);
-        q_tile_load<Q_E4M3, kScoreRows, kScoreWarps * 32>(q_ptr, r0, rows, sa);
-        key_tile_store<kScoreKeys, kScoreWarps * 32>(kw, sb, sks);
-    }
-    __syncthreads();
-    const int g = lane >> 2, t = lane & 3;
-    float acc[kScoreKeys / 8][4] = {};
-#pragma unroll
-    for (int ks = 0; ks < kIdxDim / 32; ++ks) {
-        uint32_t a[4];
-        a[0] = *reinterpret_cast<const uint32_t*>(&sa[warp * 16 + g][ks * 32 + 4 * t]);
-        a[1] = *reinterpret_cast<const uint32_t*>(&sa[warp * 16 + g + 8][ks * 32 + 4 * t]);
-        a[2] = *reinterpret_cast<const uint32_t*>(&sa[warp * 16 + g][ks * 32 + 16 + 4 * t]);
-        a[3] = *reinterpret_cast<const uint32_t*>(&sa[warp * 16 + g + 8][ks * 32 + 16 + 4 * t]);
-#pragma unroll
-        for (int j = 0; j < kScoreKeys / 8; ++j) {
-            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sb[j * 8 + g][ks * 32 + 4 * t]);
-            const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sb[j * 8 + g][ks * 32 + 16 + 4 * t]);
-            mma_e4m3(acc[j], a, b0, b1);
-        }
-    }
-    const int h = g & 3;
+    const int64_t n_all = s_n;
+    const int64_t t0 = (int64_t) blockIdx.x * tpb;
+    const int64_t total_tiles = (n_all + kScoreKeys - 1) / kScoreKeys;
+    if (t0 >= total_tiles) return;
+    const int n_tiles = (int) min((int64_t) tpb, total_tiles - t0);
+    const int64_t key_limit = min((t0 + n_tiles) * (int64_t) kScoreKeys, n_all);
+    const bool aligned16 = ((((uintptr_t) idx) | (uintptr_t) cs) & 15u) == 0u;
+
+    // Issue tile 0 via cp.async, then load Q and prefetch tiles 1..2 while tile 0 is in flight.
+    key_tile_cpasync<kScoreKeys, kScoreWarps * 32>(aligned16, idx, cs, t0 * kScoreKeys, n_all, sb[0], sks[0]);
+    sdsa_cp_commit();
+    q_tile_load<Q_E4M3, kScoreRows, kScoreWarps * 32>(q_ptr, r0, rows, sa);
+    if (n_tiles > 1) key_tile_prefetch_one<kScoreKeys>(idx, cs, (t0 + 1) * kScoreKeys, key_limit);
+    if (n_tiles > 2) key_tile_prefetch_one<kScoreKeys>(idx, cs, (t0 + 2) * kScoreKeys, key_limit);
+
+    const int g = lane >> 2, t_lane = lane & 3, h = g & 3;
+    int r_out[2];
+    float w_out[2];
+    int64_t n_out[2];
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
         const int r = r0 + warp * (16 / kIdxHeads) + (g >> 2) + 2 * half;
-        const bool live = r < rows && (int64_t) pos[r < rows ? r : 0] + 1 > top_k;
-        const float w = live ? qw[(size_t) r * kIdxHeads + h] : 0.f;
-        const int64_t n = live ? (int64_t) pos[r] + 1 : 0;
+        const bool live = r < rows && (int64_t) pos[r] + 1 > top_k;
+        r_out[half] = r;
+        w_out[half] = live ? qw[(size_t) r * kIdxHeads + h] : 0.f;
+        n_out[half] = live ? (int64_t) pos[r] + 1 : 0;
+    }
+
+    for (int ti = 0; ti < n_tiles; ++ti) {
+        sdsa_cp_wait<0>();
+        __syncthreads();
+        if (ti + 1 < n_tiles) {
+            key_tile_cpasync<kScoreKeys, kScoreWarps * 32>(aligned16, idx, cs, (t0 + ti + 1) * kScoreKeys, n_all,
+                                                           sb[(ti + 1) & 1], sks[(ti + 1) & 1]);
+            sdsa_cp_commit();
+        }
+        if (ti + 3 < n_tiles) key_tile_prefetch_one<kScoreKeys>(idx, cs, (t0 + ti + 3) * kScoreKeys, key_limit);
+
+        const int st = ti & 1;
+        const int64_t key0 = (t0 + ti) * kScoreKeys;
+        float acc[kScoreKeys / 8][4] = {};
 #pragma unroll
-        for (int j = 0; j < kScoreKeys / 8; ++j)
+        for (int ks = 0; ks < kIdxDim / 32; ++ks) {
+            const int o0 = sw128(g, ks * 32 + 4 * t_lane);
+            const int o1 = sw128(g, ks * 32 + 16 + 4 * t_lane);
+            uint32_t a[4];
+            a[0] = *reinterpret_cast<const uint32_t*>(&sa[warp * 16 + g][o0]);
+            a[1] = *reinterpret_cast<const uint32_t*>(&sa[warp * 16 + g + 8][o0]);
+            a[2] = *reinterpret_cast<const uint32_t*>(&sa[warp * 16 + g][o1]);
+            a[3] = *reinterpret_cast<const uint32_t*>(&sa[warp * 16 + g + 8][o1]);
 #pragma unroll
-            for (int e = 0; e < 2; ++e) {
-                float v = w * fmaxf(acc[j][2 * half + e], 0.0f);
-                v += __shfl_xor_sync(0xffffffffu, v, 4);
-                v += __shfl_xor_sync(0xffffffffu, v, 8);
-                const int kk = j * 8 + 2 * t + e;
-                if (h == 0 && key0 + kk < n) scores[(size_t) r * ld + key0 + kk] = v * sks[kk];
+            for (int j = 0; j < kScoreKeys / 8; ++j) {
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sb[st][j * 8 + g][o0]);
+                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sb[st][j * 8 + g][o1]);
+                mma_e4m3(acc[j], a, b0, b1);
             }
+        }
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const int r = r_out[half];
+            const float w = w_out[half];
+            const int64_t n = n_out[half];
+#pragma unroll
+            for (int j = 0; j < kScoreKeys / 8; ++j)
+#pragma unroll
+                for (int e = 0; e < 2; ++e) {
+                    float v = w * fmaxf(acc[j][2 * half + e], 0.0f);
+                    v += __shfl_xor_sync(0xffffffffu, v, 4);
+                    v += __shfl_xor_sync(0xffffffffu, v, 8);
+                    const int kk = j * 8 + 2 * t_lane + e;
+                    if (h == 0 && key0 + kk < n) scores[(size_t) r * ld + key0 + kk] = v * sks[st][kk];
+                }
+        }
     }
 }
 
 template <bool Q_E4M3>
-__global__ void __launch_bounds__(kScoreWarps * 32) idx_scores_kernel(const void* __restrict__ q_ptr,
-                                                                      const float* __restrict__ qw,
-                                                                      const int32_t* __restrict__ pos, int rows, int top_k,
-                                                                      const uint8_t* __restrict__ idx, int64_t cs,
-                                                                      float* __restrict__ scores, int64_t ld) {
+__global__ void __launch_bounds__(kScoreWarps * 32, 2) idx_scores_kernel(
+    const void* __restrict__ q_ptr, const float* __restrict__ qw, const int32_t* __restrict__ pos, int rows, int top_k,
+    const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores, int64_t ld, int tpb) {
     bk::pdl_wait();
-    idx_scores_wide_stage<Q_E4M3>(q_ptr, qw, pos, rows, top_k, idx, cs, scores, ld);
+    idx_scores_wide_stage<Q_E4M3>(q_ptr, qw, pos, rows, top_k, idx, cs, scores, ld, (int) blockIdx.y * kScoreRows, tpb);
 }
 
-// Narrow (decode) stage: 4 rows x 64 keys per block, 4 warps (16 keys/warp), 4 blocks/SM occupancy.
+__global__ void __launch_bounds__(kScoreWarps * 32, 2) idx_scores_wide_segs_kernel(
+    const uint8_t* __restrict__ q8, const float* __restrict__ qw, const int32_t* __restrict__ pos, int top_k,
+    const SdsaSeg* __restrict__ segs, int64_t idx_off, int64_t cs, float* __restrict__ scores, int64_t ld,
+    int score_row0, int tpb) {
+    bk::pdl_wait();
+    const SdsaSeg sg = segs[blockIdx.z];
+    const int r0 = (int) blockIdx.y * kScoreRows;
+    if (r0 >= sg.rows) return;
+    idx_scores_wide_stage<true>(q8 + (size_t) sg.row0 * kIdxHeads * kIdxDim, qw + (size_t) sg.row0 * kIdxHeads,
+                                pos + sg.row0, sg.rows, top_k, sg.idx + idx_off, cs,
+                                scores + (size_t) (sg.row0 - score_row0) * ld, ld, r0, tpb);
+}
+
+// Narrow (decode) stage: 4 rows x 64 keys per tile, 4 warps (16 keys/warp), 2-stage cp.async pipeline, 4 blocks/SM.
 constexpr int kDecScoreWarps = 4, kDecScoreRows = 4, kDecScoreKeys = 64, kDecWarpKeys = kDecScoreKeys / kDecScoreWarps;
 template <bool Q_E4M3>
 __device__ void idx_scores_decode_stage(const void* __restrict__ q_ptr, const float* __restrict__ qw,
                                         const int32_t* __restrict__ pos, int rows, int top_k,
                                         const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores,
-                                        int64_t ld) {
-    const int r0 = blockIdx.y * kDecScoreRows, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    const int64_t key0 = (int64_t) blockIdx.x * kDecScoreKeys;
+                                        int64_t ld, int r0, int tpb) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     __shared__ int64_t s_n;
     if (threadIdx.x == 0) {
         int64_t n = 0;
@@ -394,67 +471,105 @@ __device__ void idx_scores_decode_stage(const void* __restrict__ q_ptr, const fl
         }
         s_n = n;
     }
-    __shared__ __align__(16) uint8_t sa[kDecScoreRows * kIdxHeads][kScoreLd];
-    __shared__ __align__(16) uint8_t sb[kDecScoreKeys][kScoreLd];
-    __shared__ float sks[kDecScoreKeys];
+    __shared__ __align__(16) uint8_t sa[kDecScoreRows * kIdxHeads][kIdxDim];
+    __shared__ __align__(16) uint8_t sb[2][kDecScoreKeys][kIdxDim];
+    __shared__ float sks[2][kDecScoreKeys];
     __syncthreads();
-    if (key0 >= s_n) return;
-    if (((((uintptr_t) idx) | (uintptr_t) cs) & 15u) == 0u) {
-        uint4 kv[kDecScoreKeys * kKeyVecs / (kDecScoreWarps * 32)];
-        float ks = 0.f;
-        key_tile_load_v4<kDecScoreKeys, kDecScoreWarps * 32>(kv, ks, idx, cs, key0, s_n);
-        q_tile_load<Q_E4M3, kDecScoreRows, kDecScoreWarps * 32>(q_ptr, r0, rows, sa);
-        key_tile_store_v4<kDecScoreKeys, kDecScoreWarps * 32>(kv, ks, sb, sks);
-    } else {
-        uint32_t kw[kKeyTileLoads<kDecScoreKeys, kDecScoreWarps * 32>];
-        key_tile_load<kDecScoreKeys, kDecScoreWarps * 32>(kw, idx, cs, key0, s_n);
-        q_tile_load<Q_E4M3, kDecScoreRows, kDecScoreWarps * 32>(q_ptr, r0, rows, sa);
-        key_tile_store<kDecScoreKeys, kDecScoreWarps * 32>(kw, sb, sks);
-    }
-    __syncthreads();
-    const int g = lane >> 2, t = lane & 3;
+    const int64_t n_all = s_n;
+    const int64_t t0 = (int64_t) blockIdx.x * tpb;
+    const int64_t total_tiles = (n_all + kDecScoreKeys - 1) / kDecScoreKeys;
+    if (t0 >= total_tiles) return;
+    const int n_tiles = (int) min((int64_t) tpb, total_tiles - t0);
+    const int64_t key_limit = min((t0 + n_tiles) * (int64_t) kDecScoreKeys, n_all);
+    const bool aligned16 = ((((uintptr_t) idx) | (uintptr_t) cs) & 15u) == 0u;
+
+    key_tile_cpasync<kDecScoreKeys, kDecScoreWarps * 32>(aligned16, idx, cs, t0 * kDecScoreKeys, n_all, sb[0], sks[0]);
+    sdsa_cp_commit();
+    q_tile_load<Q_E4M3, kDecScoreRows, kDecScoreWarps * 32>(q_ptr, r0, rows, sa);
+    if (n_tiles > 1) key_tile_prefetch_one<kDecScoreKeys>(idx, cs, (t0 + 1) * kDecScoreKeys, key_limit);
+    if (n_tiles > 2) key_tile_prefetch_one<kDecScoreKeys>(idx, cs, (t0 + 2) * kDecScoreKeys, key_limit);
+
+    const int g = lane >> 2, t_lane = lane & 3, h = g & 3;
     const int wbase = warp * kDecWarpKeys;
-    float acc[kDecWarpKeys / 8][4] = {};
-#pragma unroll
-    for (int ks = 0; ks < kIdxDim / 32; ++ks) {
-        uint32_t a[4];
-        a[0] = *reinterpret_cast<const uint32_t*>(&sa[g][ks * 32 + 4 * t]);
-        a[1] = *reinterpret_cast<const uint32_t*>(&sa[g + 8][ks * 32 + 4 * t]);
-        a[2] = *reinterpret_cast<const uint32_t*>(&sa[g][ks * 32 + 16 + 4 * t]);
-        a[3] = *reinterpret_cast<const uint32_t*>(&sa[g + 8][ks * 32 + 16 + 4 * t]);
-#pragma unroll
-        for (int j = 0; j < kDecWarpKeys / 8; ++j) {
-            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sb[wbase + j * 8 + g][ks * 32 + 4 * t]);
-            const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sb[wbase + j * 8 + g][ks * 32 + 16 + 4 * t]);
-            mma_e4m3(acc[j], a, b0, b1);
-        }
-    }
-    const int h = g & 3;
+    int r_out[2];
+    float w_out[2];
+    int64_t n_out[2];
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
         const int r = r0 + (g >> 2) + 2 * half;
-        const bool live = r < rows && (int64_t) pos[r < rows ? r : 0] + 1 > top_k;
-        const float w = live ? qw[(size_t) r * kIdxHeads + h] : 0.f;
-        const int64_t n = live ? (int64_t) pos[r] + 1 : 0;
+        const bool live = r < rows && (int64_t) pos[r] + 1 > top_k;
+        r_out[half] = r;
+        w_out[half] = live ? qw[(size_t) r * kIdxHeads + h] : 0.f;
+        n_out[half] = live ? (int64_t) pos[r] + 1 : 0;
+    }
+
+    for (int ti = 0; ti < n_tiles; ++ti) {
+        sdsa_cp_wait<0>();
+        __syncthreads();
+        if (ti + 1 < n_tiles) {
+            key_tile_cpasync<kDecScoreKeys, kDecScoreWarps * 32>(aligned16, idx, cs, (t0 + ti + 1) * kDecScoreKeys, n_all,
+                                                                 sb[(ti + 1) & 1], sks[(ti + 1) & 1]);
+            sdsa_cp_commit();
+        }
+        if (ti + 3 < n_tiles) key_tile_prefetch_one<kDecScoreKeys>(idx, cs, (t0 + ti + 3) * kDecScoreKeys, key_limit);
+
+        const int st = ti & 1;
+        const int64_t key0 = (t0 + ti) * kDecScoreKeys;
+        float acc[kDecWarpKeys / 8][4] = {};
 #pragma unroll
-        for (int j = 0; j < kDecWarpKeys / 8; ++j)
+        for (int ks = 0; ks < kIdxDim / 32; ++ks) {
+            const int o0 = sw128(g, ks * 32 + 4 * t_lane);
+            const int o1 = sw128(g, ks * 32 + 16 + 4 * t_lane);
+            uint32_t a[4];
+            a[0] = *reinterpret_cast<const uint32_t*>(&sa[g][o0]);
+            a[1] = *reinterpret_cast<const uint32_t*>(&sa[g + 8][o0]);
+            a[2] = *reinterpret_cast<const uint32_t*>(&sa[g][o1]);
+            a[3] = *reinterpret_cast<const uint32_t*>(&sa[g + 8][o1]);
 #pragma unroll
-            for (int e = 0; e < 2; ++e) {
-                float v = w * fmaxf(acc[j][2 * half + e], 0.0f);
-                v += __shfl_xor_sync(0xffffffffu, v, 4);
-                v += __shfl_xor_sync(0xffffffffu, v, 8);
-                const int kk = wbase + j * 8 + 2 * t + e;
-                if (h == 0 && key0 + kk < n) scores[(size_t) r * ld + key0 + kk] = v * sks[kk];
+            for (int j = 0; j < kDecWarpKeys / 8; ++j) {
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sb[st][wbase + j * 8 + g][o0]);
+                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sb[st][wbase + j * 8 + g][o1]);
+                mma_e4m3(acc[j], a, b0, b1);
             }
+        }
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const int r = r_out[half];
+            const float w = w_out[half];
+            const int64_t n = n_out[half];
+#pragma unroll
+            for (int j = 0; j < kDecWarpKeys / 8; ++j)
+#pragma unroll
+                for (int e = 0; e < 2; ++e) {
+                    float v = w * fmaxf(acc[j][2 * half + e], 0.0f);
+                    v += __shfl_xor_sync(0xffffffffu, v, 4);
+                    v += __shfl_xor_sync(0xffffffffu, v, 8);
+                    const int kk = wbase + j * 8 + 2 * t_lane + e;
+                    if (h == 0 && key0 + kk < n) scores[(size_t) r * ld + key0 + kk] = v * sks[st][kk];
+                }
+        }
     }
 }
 
 template <bool Q_E4M3>
 __global__ void __launch_bounds__(kDecScoreWarps * 32, 4) idx_scores_decode_kernel(
     const void* __restrict__ q_ptr, const float* __restrict__ qw, const int32_t* __restrict__ pos, int rows, int top_k,
-    const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores, int64_t ld) {
+    const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores, int64_t ld, int tpb) {
     bk::pdl_wait();
-    idx_scores_decode_stage<Q_E4M3>(q_ptr, qw, pos, rows, top_k, idx, cs, scores, ld);
+    idx_scores_decode_stage<Q_E4M3>(q_ptr, qw, pos, rows, top_k, idx, cs, scores, ld, (int) blockIdx.y * kDecScoreRows, tpb);
+}
+
+__global__ void __launch_bounds__(kDecScoreWarps * 32, 4) idx_scores_decode_segs_kernel(
+    const uint8_t* __restrict__ q8, const float* __restrict__ qw, const int32_t* __restrict__ pos, int top_k,
+    const SdsaSeg* __restrict__ segs, int64_t idx_off, int64_t cs, float* __restrict__ scores, int64_t ld,
+    int score_row0, int tpb) {
+    bk::pdl_wait();
+    const SdsaSeg sg = segs[blockIdx.z];
+    const int r0 = (int) blockIdx.y * kDecScoreRows;
+    if (r0 >= sg.rows) return;
+    idx_scores_decode_stage<true>(q8 + (size_t) sg.row0 * kIdxHeads * kIdxDim, qw + (size_t) sg.row0 * kIdxHeads,
+                                  pos + sg.row0, sg.rows, top_k, sg.idx + idx_off, cs,
+                                  scores + (size_t) (sg.row0 - score_row0) * ld, ld, r0, tpb);
 }
 
 // ---- thin top-k and attention kernel wrappers -------------------------------------------------------------------------
@@ -689,6 +804,16 @@ int top_chunks(int top_k, int64_t max_keys) {
     return (int) std::max<int64_t>(1, std::min<int64_t>(by_keys, kTopMaxChunks));
 }
 
+int score_tiles_per_block(int64_t n_key_tiles, int64_t row_blocks, bool decode, cudaStream_t st) {
+    const int64_t min_wave = (int64_t) (decode ? 4 : 3) * (int64_t) multiprocessors(st);
+    const int64_t total_tiles = n_key_tiles * row_blocks;
+    int tpb = 1;
+    if (total_tiles >= min_wave * 8) tpb = 8;
+    else if (total_tiles >= min_wave * 4) tpb = 4;
+    else if (total_tiles >= min_wave * 2) tpb = 2;
+    return tpb;
+}
+
 template <bool Q_E4M3>
 void launch_idx_scores(const void* q_ptr, const float* qw, const int32_t* pos, int rows, int heads, int top_k,
                        const SdsaCache& c, int64_t max_keys, float* scores, int64_t ld, void* stream) {
@@ -697,15 +822,19 @@ void launch_idx_scores(const void* q_ptr, const float* qw, const int32_t* pos, i
     const cudaStream_t st = (cudaStream_t) stream;
     const int64_t cs = idx_stride(c);
     if (rows <= 8) {
-        const dim3 grid((unsigned) ((max_keys + kDecScoreKeys - 1) / kDecScoreKeys),
-                        (unsigned) ((rows + kDecScoreRows - 1) / kDecScoreRows));
+        const int64_t n_key_tiles = (max_keys + kDecScoreKeys - 1) / kDecScoreKeys;
+        const int64_t row_blocks = (rows + kDecScoreRows - 1) / kDecScoreRows;
+        const int tpb = score_tiles_per_block(n_key_tiles, row_blocks, true, st);
+        const dim3 grid((unsigned) ((n_key_tiles + tpb - 1) / tpb), (unsigned) row_blocks);
         bk::launch_pdl(idx_scores_decode_kernel<Q_E4M3>, grid, dim3(kDecScoreWarps * 32), 0, st, q_ptr, qw, pos, rows, top_k,
-                       c.idx, cs, scores, ld);
+                       c.idx, cs, scores, ld, tpb);
     } else {
-        const dim3 grid((unsigned) ((max_keys + kScoreKeys - 1) / kScoreKeys),
-                        (unsigned) ((rows + kScoreRows - 1) / kScoreRows));
+        const int64_t n_key_tiles = (max_keys + kScoreKeys - 1) / kScoreKeys;
+        const int64_t row_blocks = (rows + kScoreRows - 1) / kScoreRows;
+        const int tpb = score_tiles_per_block(n_key_tiles, row_blocks, false, st);
+        const dim3 grid((unsigned) ((n_key_tiles + tpb - 1) / tpb), (unsigned) row_blocks);
         bk::launch_pdl(idx_scores_kernel<Q_E4M3>, grid, dim3(kScoreWarps * 32), 0, st, q_ptr, qw, pos, rows, top_k, c.idx, cs,
-                       scores, ld);
+                       scores, ld, tpb);
     }
     check(Q_E4M3 ? "idx_scores_e4m3" : "idx_scores");
 }
@@ -756,6 +885,15 @@ void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, in
     check("kv_store");
 }
 
+void kv_store_segs(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, KvFmt fmt, int64_t cs,
+                   const SdsaSeg* segs, int nseg, int64_t kv_off, void* stream) {
+    if (rows <= 0 || nseg <= 0) return;
+    const int64_t stride = cs ? cs : (int64_t) kv_row_bytes(fmt);
+    bk::launch_pdl(kv_store_segs_kernel, dim3(rows), dim3(128), 0, (cudaStream_t) stream, k, v, ld, pos, segs, nseg, kv_off,
+                   stride, (int) fmt);
+    check("kv_store_segs");
+}
+
 void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_norm, const float* k_bias, float eps,
                  const int32_t* pos, int rows, int heads, float head_scale, const SdsaCache& c, float* qf, float* qw,
                  void* stream) {
@@ -776,6 +914,17 @@ void idx_prepare_e4m3(const float* q, const float* kw, int64_t ld_kw, const floa
     check("idx_prepare_e4m3");
 }
 
+void idx_prepare_e4m3_segs(const float* q, const float* kw, int64_t ld_kw, const float* k_norm, const float* k_bias,
+                           float eps, const int32_t* pos, int rows, int heads, float head_scale, int64_t cs,
+                           const SdsaSeg* segs, int nseg, int64_t idx_off, uint8_t* q8, float* qw, void* stream) {
+    if (rows <= 0 || nseg <= 0) return;
+    if (heads > kIdxMaxHeads) throw std::runtime_error("mistral5 idx_prepare_e4m3_segs: too many indexer heads");
+    const int64_t stride = cs ? cs : (int64_t) kIdxRowBytes;
+    bk::launch_pdl(idx_prepare_e4m3_segs_kernel, dim3(rows), dim3(32 * (heads + 1)), 0, (cudaStream_t) stream, q, kw, ld_kw,
+                   k_norm, k_bias, eps, pos, heads, head_scale, segs, nseg, idx_off, stride, q8, qw);
+    check("idx_prepare_e4m3_segs");
+}
+
 void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k, const SdsaCache& c,
                 int64_t max_keys, float* scores, int64_t ld, void* stream) {
     launch_idx_scores<false>(qf, qw, pos, rows, heads, top_k, c, max_keys, scores, ld, stream);
@@ -784,6 +933,31 @@ void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, 
 void idx_scores_e4m3(const uint8_t* q8, const float* qw, const int32_t* pos, int rows, int heads, int top_k,
                      const SdsaCache& c, int64_t max_keys, float* scores, int64_t ld, void* stream) {
     launch_idx_scores<true>(q8, qw, pos, rows, heads, top_k, c, max_keys, scores, ld, stream);
+}
+
+void idx_scores_e4m3_segs(const uint8_t* q8, const float* qw, const int32_t* pos, int heads, int top_k, int64_t cs,
+                          const SdsaSeg* segs, int nseg, int max_seg_rows, int64_t idx_off, int64_t max_keys,
+                          float* scores, int64_t ld, void* stream, int score_row0) {
+    if (nseg <= 0 || max_seg_rows <= 0 || max_keys <= top_k) return;
+    if (heads != kIdxHeads) throw std::runtime_error("mistral5 idx_scores_e4m3_segs: the indexer has 4 heads");
+    const cudaStream_t st = (cudaStream_t) stream;
+    const int64_t stride = cs ? cs : (int64_t) kIdxRowBytes;
+    if (max_seg_rows <= kRows) {
+        const int64_t n_key_tiles = (max_keys + kDecScoreKeys - 1) / kDecScoreKeys;
+        const int64_t row_blocks = (max_seg_rows + kDecScoreRows - 1) / kDecScoreRows;
+        const int tpb = score_tiles_per_block(n_key_tiles, row_blocks * nseg, true, st);
+        const dim3 grid((unsigned) ((n_key_tiles + tpb - 1) / tpb), (unsigned) row_blocks, (unsigned) nseg);
+        bk::launch_pdl(idx_scores_decode_segs_kernel, grid, dim3(kDecScoreWarps * 32), 0, st, q8, qw, pos, top_k, segs,
+                       idx_off, stride, scores, ld, score_row0, tpb);
+    } else {
+        const int64_t n_key_tiles = (max_keys + kScoreKeys - 1) / kScoreKeys;
+        const int64_t row_blocks = (max_seg_rows + kScoreRows - 1) / kScoreRows;
+        const int tpb = score_tiles_per_block(n_key_tiles, row_blocks * nseg, false, st);
+        const dim3 grid((unsigned) ((n_key_tiles + tpb - 1) / tpb), (unsigned) row_blocks, (unsigned) nseg);
+        bk::launch_pdl(idx_scores_wide_segs_kernel, grid, dim3(kScoreWarps * 32), 0, st, q8, qw, pos, top_k, segs, idx_off,
+                       stride, scores, ld, score_row0, tpb);
+    }
+    check("idx_scores_e4m3_segs");
 }
 
 size_t idx_topk_scratch_bytes(int rows, int top_k, int64_t max_keys) {
@@ -837,6 +1011,13 @@ void idx_topk(const float* scores, int64_t ld, const int32_t* pos, int rows, int
         }
     }
     check("idx_topk");
+}
+
+void idx_topk_segs(const float* scores, int64_t ld, const int32_t* pos, int rows, int top_k, int64_t max_keys,
+                   int32_t* sel, void* scratch, const SdsaSeg* segs, int nseg, void* stream, int score_row0) {
+    (void) segs;
+    if (rows <= 0 || nseg <= 0 || max_keys <= top_k) return;
+    idx_topk(scores, ld, pos + score_row0, rows, top_k, max_keys, sel + (size_t) score_row0 * top_k, scratch, stream);
 }
 
 size_t attn_scratch_bytes(int rows, int heads, int top_k, int64_t max_keys) {
