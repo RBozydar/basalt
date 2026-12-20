@@ -126,7 +126,9 @@ void test_idx_scores_parity(cudaStream_t st) {
     int32_t* d_kpos = dev(kpos);
     float* d_q = dev(q_raw);
     float* d_qf = zeros<float>((size_t) n_wide * kH * kIdxDim);
+    uint8_t* d_q8 = zeros<uint8_t>((size_t) n_wide * kH * kIdxDim);
     float* d_qw = zeros<float>((size_t) n_wide * kH);
+    float* d_qw8 = zeros<float>((size_t) n_wide * kH);
     idx_prepare(nullptr, d_kw, kIdxDim + kH, d_kn, d_kb, 1e-6f, d_kpos, (int) n_keys, 0, 0.04419417f, cache, nullptr,
                 nullptr, st);
     idx_prepare(nullptr, d_kw, kIdxDim + kH, d_kn, d_kb, 1e-6f, d_kpos, (int) n_keys, 0, 0.04419417f, strided, nullptr,
@@ -137,6 +139,7 @@ void test_idx_scores_parity(cudaStream_t st) {
     int32_t* d_qpos = dev(qpos);
     idx_prepare(d_q, d_kw, kIdxDim + kH, d_kn, d_kb, 1e-6f, d_qpos, n_wide, kH, 0.04419417f, cache, d_qf, d_qw, st);
     idx_prepare(d_q, d_kw, kIdxDim + kH, d_kn, d_kb, 1e-6f, d_qpos, n_wide, kH, 0.04419417f, strided, d_qf, d_qw, st);
+    idx_prepare_e4m3(d_q, d_kw, kIdxDim + kH, d_kn, d_kb, 1e-6f, d_qpos, n_wide, kH, 0.04419417f, cache, d_q8, d_qw8, st);
 
     float* d_sc_wide = zeros<float>((size_t) n_wide * n_keys);
     float* d_sc_dec = zeros<float>((size_t) n_wide * n_keys);
@@ -144,10 +147,11 @@ void test_idx_scores_parity(cudaStream_t st) {
     ck(cudaStreamSynchronize(st), "idx_scores wide");
     const auto h_wide = host(d_sc_wide, (size_t) n_wide * n_keys);
 
-    // Check decode rows = 1, 4, 5, 8, 16 on both packed and strided caches are bit-exact against wide.
+    // Check decode rows = 1, 4, 5, 8, 16 on both packed and strided caches are bit-exact against wide,
+    // and check pre-packed E4M3 query path matches bit-for-bit across both narrow and wide stages.
     for (int sc_mode = 0; sc_mode < 2; ++sc_mode) {
         const SdsaCache& c_use = sc_mode == 0 ? cache : strided;
-        for (int nr : {1, 4, 5, 8, 16}) {
+        for (int nr : {1, 4, 5, 8, 16, 32}) {
             ck(cudaMemsetAsync(d_sc_dec, 0, (size_t) n_wide * n_keys * sizeof(float), st), "memset sc_dec");
             idx_scores(d_qf, d_qw, d_qpos, nr, kH, kTop, c_use, n_keys, d_sc_dec, n_keys, st);
             ck(cudaStreamSynchronize(st), "idx_scores dec");
@@ -162,6 +166,20 @@ void test_idx_scores_parity(cudaStream_t st) {
             char msg[128];
             std::snprintf(msg, sizeof(msg), "idx_scores decode (rows=%d, strided=%d) bit-exact vs wide", nr, sc_mode);
             expect(bit_eq, msg);
+
+            ck(cudaMemsetAsync(d_sc_dec, 0, (size_t) n_wide * n_keys * sizeof(float), st), "memset sc_e4m3");
+            idx_scores_e4m3(d_q8, d_qw8, d_qpos, nr, kH, kTop, c_use, n_keys, d_sc_dec, n_keys, st);
+            ck(cudaStreamSynchronize(st), "idx_scores_e4m3");
+            const auto h_e4m3 = host(d_sc_dec, (size_t) nr * n_keys);
+            bool e4m3_eq = true;
+            for (int r = 0; r < nr; ++r) {
+                if (qpos[(size_t) r] + 1 <= kTop) continue;
+                for (int64_t k = 0; k <= qpos[(size_t) r]; ++k) {
+                    if (h_e4m3[(size_t) r * n_keys + k] != h_wide[(size_t) r * n_keys + k]) e4m3_eq = false;
+                }
+            }
+            std::snprintf(msg, sizeof(msg), "idx_scores_e4m3 (rows=%d, strided=%d) bit-exact vs wide", nr, sc_mode);
+            expect(e4m3_eq, msg);
         }
     }
 
@@ -189,7 +207,8 @@ void test_idx_scores_parity(cudaStream_t st) {
     expect(max_rel < 1e-4, "idx_scores vs fp64 reference");
 
     for (void* p : {(void*) cache.idx, (void*) strided.idx, (void*) d_kw, (void*) d_kn, (void*) d_kb, (void*) d_kpos,
-                    (void*) d_q, (void*) d_qf, (void*) d_qw, (void*) d_qpos, (void*) d_sc_wide, (void*) d_sc_dec})
+                    (void*) d_q, (void*) d_qf, (void*) d_q8, (void*) d_qw, (void*) d_qw8, (void*) d_qpos,
+                    (void*) d_sc_wide, (void*) d_sc_dec})
         cudaFree(p);
 }
 
@@ -371,6 +390,10 @@ void test_idx_topk_parity(cudaStream_t st) {
         {"tail_partial_82000_ties_r1", 1, 2048, 82000, 82000, 2, 0, false},
         {"random_200000_r2", 2, 2048, 200000, 200000, 0, 0, false},
         {"random_200000_topk3000_r1", 1, 3000, 200000, 200000, 0, 0, false},
+        {"random_16384_r64_prefill", 64, 2048, 16384, 16384, 0, 0, false},
+        {"random_131072_r16_verify", 16, 2048, 131072, 131072, 0, 0, false},
+        {"random_262144_r64_prefill", 64, 2048, 262144, 262144, 0, 0, false},
+        {"boundary_tie_262144_r8", 8, 2048, 262144, 262144, 2, 0, false},
     };
     for (const Case& c : cases) {
         const int64_t ld = c.max_keys + 4;
@@ -719,6 +742,74 @@ void test_attend_and_q8_parity(cudaStream_t st) {
         std::printf("sdsa_attend fp64 parity (fmt=%d, nk=2048): max_abs=%.3e max_rel=%.3e rows_max_abs=%.3e\n", (int) fmt,
                     max_abs, max_rel, max_abs_rows);
         expect(max_abs < 5e-3 && max_rel < 1e-2 && max_abs_rows < 5e-3, "sdsa_attend vs fp64 reference");
+
+        // Verify FP16 MMA scaling prevents overflow on huge Q (> 65504) and underflow on tiny V (< 1e-4).
+        if (fmt != KvFmt::Bf16) {
+            constexpr int64_t kExtKeys = 128;
+            auto k_ext = rnd((size_t) kExtKeys * kSdsaHeadDim, -1e-4f, 1e-4f, 351);
+            auto v_ext = rnd((size_t) kExtKeys * kSdsaHeadDim, -1e-4f, 1e-4f, 352);
+            auto q_ext = rnd((size_t) kHeads * kSdsaHeadDim, -1e5f, 1e5f, 353);
+            std::vector<int32_t> ext_pos((size_t) kExtKeys);
+            std::iota(ext_pos.begin(), ext_pos.end(), 0);
+            int32_t ext_qpos = (int32_t) (kExtKeys - 1);
+            SdsaCache c_ext{};
+            c_ext.fmt = fmt;
+            c_ext.kv = zeros<uint8_t>((size_t) kExtKeys * kv_row_bytes(fmt));
+            float* d_ke = dev(k_ext);
+            float* d_ve = dev(v_ext);
+            float* d_qe = dev(q_ext);
+            int32_t* d_ep = dev(ext_pos);
+            int32_t* d_eqp = dev(std::vector<int32_t>{ext_qpos});
+            float* d_oe = zeros<float>((size_t) kHeads * kSdsaHeadDim);
+            kv_store(d_ke, d_ve, kSdsaHeadDim, d_ep, (int) kExtKeys, c_ext, st);
+            sdsa_attend_rows(d_qe, (int64_t) kHeads * kSdsaHeadDim, d_eqp, d_sel, 1, kHeads, kTop, scale, c_ext, d_oe, st);
+            ck(cudaStreamSynchronize(st), "attend extreme scale");
+            const auto h_oe = host(d_oe, (size_t) kHeads * kSdsaHeadDim);
+            const auto h_kve = host(c_ext.kv, (size_t) kExtKeys * kv_row_bytes(fmt));
+            bool ext_finite = true;
+            double ext_max_rel = 0.0;
+            for (int h = 0; h < kHeads; ++h) {
+                std::vector<double> sc_e((size_t) kExtKeys);
+                double mx = -1e300;
+                for (int ki = 0; ki < kExtKeys; ++ki) {
+                    const uint8_t* row = h_kve.data() + (size_t) ki * rb;
+                    const float* sc = reinterpret_cast<const float*>(row + 2 * kSdsaHeadDim);
+                    double dot = 0.0;
+                    for (int d = 0; d < kSdsaHeadDim; ++d) {
+                        const uint8_t cd = row[d];
+                        const double raw = fmt == KvFmt::Fp8 ? (double) host_e4m3(cd) : (double) (int8_t) cd;
+                        dot += (double) q_ext[(size_t) h * kSdsaHeadDim + d] * raw * (double) sc[d >= 128 ? 1 : 0];
+                    }
+                    sc_e[(size_t) ki] = dot * (double) scale;
+                    mx = std::max(mx, sc_e[(size_t) ki]);
+                }
+                double sum = 0.0, acc[kSdsaHeadDim] = {};
+                for (int ki = 0; ki < kExtKeys; ++ki) {
+                    const double w = std::exp(sc_e[(size_t) ki] - mx);
+                    sum += w;
+                    const uint8_t* row = h_kve.data() + (size_t) ki * rb;
+                    const float* sc = reinterpret_cast<const float*>(row + 2 * kSdsaHeadDim);
+                    for (int d = 0; d < kSdsaHeadDim; ++d) {
+                        const uint8_t cd = row[kSdsaHeadDim + d];
+                        const double raw = fmt == KvFmt::Fp8 ? (double) host_e4m3(cd) : (double) (int8_t) cd;
+                        acc[d] += w * raw * (double) sc[2 + (d >= 128 ? 1 : 0)];
+                    }
+                }
+                double nmax = 0.0;
+                for (int d = 0; d < kSdsaHeadDim; ++d) nmax = std::max(nmax, std::fabs(acc[d] / sum));
+                for (int d = 0; d < kSdsaHeadDim; ++d) {
+                    const float gv = h_oe[(size_t) h * kSdsaHeadDim + d];
+                    if (!std::isfinite(gv)) ext_finite = false;
+                    ext_max_rel = std::max(ext_max_rel, std::fabs((double) gv - acc[d] / sum) / (nmax + 1e-12));
+                }
+            }
+            std::snprintf(rmsg, sizeof(rmsg), "sdsa_attend extreme Q/V FP16 scaling (fmt=%d, max_rel=%.2e)", (int) fmt,
+                          ext_max_rel);
+            expect(ext_finite && ext_max_rel < 1e-2, rmsg);
+            for (void* p : {(void*) c_ext.kv, (void*) d_ke, (void*) d_ve, (void*) d_qe, (void*) d_ep, (void*) d_eqp,
+                            (void*) d_oe})
+                cudaFree(p);
+        }
         cudaFree(cache.kv);
     }
 

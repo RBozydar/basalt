@@ -13,8 +13,9 @@ namespace {
 constexpr int kTopThreads = 1024;
 constexpr int kTopHistBins = 2048;       // 11 bits (passes 0 & 1); 1024 bins (10 bits) for pass 2
 constexpr int kTopChunkKeys = 8192;      // 8192 floats = 8 floats/thread (single global read, register-cached)
-constexpr int kTopChunkMinKeys = 32768;  // split into 2 stages once max_keys >= 32768
-constexpr int kTopMaxChunks = 64;
+constexpr int kTopChunkMinKeys = kTopChunkKeys + 1;  // split whenever max_keys > 8192 so Stage-1 stays register-cached
+constexpr int kTopMaxChunks = 128;
+constexpr int kTopCandRegMax = 16384;    // 16 uint64_t candidates/thread = 16384 per block, register-cached
 
 __device__ __forceinline__ uint32_t order_key(float f) {
     const uint32_t u = __float_as_uint(f);
@@ -449,6 +450,160 @@ __device__ void top_select_cand_stage(TopRadixShared& sm, const uint64_t* __rest
         uint8_t vm = 0u;
         load4(i4, bidx, ks, vm);
         emit_4x_ordered(sm, ks, vm, bidx, pre, mask, want, ties_taken, out_base, out);
+    }
+}
+
+// Compact 4 contiguous register-cached candidates (order_key, orig_pos) per thread in ascending order.
+template <class Out>
+__device__ __forceinline__ void emit_4x_ordered_cand(TopRadixShared& sm, const uint32_t (&ks)[4], const uint32_t (&ps)[4],
+                                                     uint8_t vmask, uint32_t thr, uint32_t mask, uint32_t want_ties,
+                                                     int& ties_taken, int& out_base, Out out) {
+    uint8_t above_m = 0, tie_m = 0;
+    int n_tie = 0;
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        if ((vmask >> q) & 1u) {
+            const uint32_t km = ks[q] & mask;
+            if (km > thr) {
+                above_m |= (uint8_t) (1u << q);
+            } else if (km == thr) {
+                tie_m |= (uint8_t) (1u << q);
+                ++n_tie;
+            }
+        }
+    }
+    int all_t = 0;
+    const int tie_off = block_excl_scan(sm.wt, n_tie, all_t);
+    uint8_t keep_m = above_m;
+    int t_cur = ties_taken + tie_off;
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        if ((tie_m >> q) & 1u) {
+            if (t_cur < (int) want_ties) keep_m |= (uint8_t) (1u << q);
+            ++t_cur;
+        }
+    }
+    const int n_keep = __popc((unsigned) keep_m);
+    int total_keep = 0;
+    const int out_off = block_excl_scan(sm.wsum, n_keep, total_keep);
+    int r_cur = out_base + out_off;
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        if ((keep_m >> q) & 1u) out(r_cur++, ks[q], ps[q]);
+    }
+    ties_taken += all_t;
+    out_base += total_keep;
+    __syncthreads();
+}
+
+// Single-read register-cached 11+11+10 bit top-k over up to 16384 packed uint64_t candidates (16/thread).
+template <class Out>
+__device__ void top_select_cand_reg16k_stage(TopRadixShared& sm, const uint64_t* __restrict__ cr, int total_valid,
+                                             uint32_t take, Out out) {
+    if (take == 0u) return;
+    const int tid = (int) threadIdx.x;
+    const int lane = tid & 31;
+    const ulonglong2* __restrict__ cr2 = reinterpret_cast<const ulonglong2*>(cr);
+    const bool aligned16 = (((uintptr_t) cr) & 15u) == 0u;
+    const int n4 = total_valid >> 2;
+
+    uint32_t rk[4][4] = {};
+    uint32_t rp[4][4] = {};
+    uint32_t vmask = 0u;
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        if (w == 0 || w * 4096 < total_valid) {
+            const int i4 = w * kTopThreads + tid;
+            const int bidx = i4 << 2;
+            if (aligned16 && i4 < n4) {
+                const ulonglong2 a = cr2[2 * i4];
+                const ulonglong2 b = cr2[2 * i4 + 1];
+                rk[w][0] = (uint32_t) (a.x >> 32); rp[w][0] = (uint32_t) a.x;
+                rk[w][1] = (uint32_t) (a.y >> 32); rp[w][1] = (uint32_t) a.y;
+                rk[w][2] = (uint32_t) (b.x >> 32); rp[w][2] = (uint32_t) b.x;
+                rk[w][3] = (uint32_t) (b.y >> 32); rp[w][3] = (uint32_t) b.y;
+                vmask |= 0xFu << (w * 4);
+            } else {
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    if (bidx + q < total_valid) {
+                        const uint64_t v = cr[bidx + q];
+                        rk[w][q] = (uint32_t) (v >> 32);
+                        rp[w][q] = (uint32_t) v;
+                        vmask |= 1u << (w * 4 + q);
+                    }
+                }
+            }
+        }
+    }
+
+    sm.hist[tid] = 0u;
+    sm.hist[tid + kTopThreads] = 0u;
+    __syncthreads();
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        if (w == 0 || w * 4096 < total_valid) {
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const bool ok = ((vmask >> (w * 4 + q)) & 1u) != 0u;
+                hist_add_warp(sm.hist, ok, ok ? (rk[w][q] >> 21) : 0u, lane);
+            }
+        }
+    }
+    __syncthreads();
+    find_thr_bin_2048(sm, take);
+    uint32_t pre = sm.thr_bin << 21;
+    uint32_t mask = 0xFFE00000u;
+    uint32_t want = sm.need;
+
+    if (want < sm.eq_total) {
+        sm.hist[tid] = 0u;
+        sm.hist[tid + kTopThreads] = 0u;
+        __syncthreads();
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            if (w == 0 || w * 4096 < total_valid) {
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const bool ok = (((vmask >> (w * 4 + q)) & 1u) != 0u) && ((rk[w][q] & mask) == pre);
+                    hist_add_warp(sm.hist, ok, ok ? ((rk[w][q] >> 10) & 0x7FFu) : 0u, lane);
+                }
+            }
+        }
+        __syncthreads();
+        find_thr_bin_2048(sm, want);
+        pre |= sm.thr_bin << 10;
+        mask |= 0x001FFC00u;
+        want = sm.need;
+    }
+
+    if (want < sm.eq_total) {
+        sm.hist[tid] = 0u;
+        __syncthreads();
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            if (w == 0 || w * 4096 < total_valid) {
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const bool ok = (((vmask >> (w * 4 + q)) & 1u) != 0u) && ((rk[w][q] & mask) == pre);
+                    hist_add_warp(sm.hist, ok, ok ? (rk[w][q] & 0x3FFu) : 0u, lane);
+                }
+            }
+        }
+        __syncthreads();
+        find_thr_bin_1024(sm, want);
+        pre |= sm.thr_bin;
+        mask = 0xFFFFFFFFu;
+        want = sm.need;
+    }
+
+    int ties_taken = 0, out_base = 0;
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        if (w == 0 || w * 4096 < total_valid) {
+            const uint8_t vw = (uint8_t) ((vmask >> (w * 4)) & 0xFu);
+            emit_4x_ordered_cand(sm, rk[w], rp[w], vw, pre, mask, want, ties_taken, out_base, out);
+        }
     }
 }
 

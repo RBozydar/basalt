@@ -74,6 +74,7 @@ __global__ void __launch_bounds__(256) native_gu_staged_kernel(
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     pdl_wait();
     const int ng = *n_groups;
+    if (ng <= (int) gridDim.y) pdl_launch_dependents();
     if ((int) blockIdx.y >= ng) return;
     const int R0 = 32 * (int) blockIdx.x + 4 * warp;   // the warp's first row of the 2 * n_ff
     const bool is_up = R0 >= L.n_ff;
@@ -83,10 +84,11 @@ __global__ void __launch_bounds__(256) native_gu_staged_kernel(
     float* dst = is_up ? up : gate;
     for (int g = blockIdx.y; g < ng; g += gridDim.y) {
         __syncthreads();
+        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+        if (e0 >= e1) continue;   // only the entry loop commits and waits for the weight copies
         const uint8_t* src = reinterpret_cast<const uint8_t*>(grp_ptr[g]) + w_off;
         for (int u = threadIdx.x & 127; u < 4 * 102; u += 128)
-            mxfp4_cp_async_ca_16(sw + (warp / 4) * 4 * 1632 + u * 16, src + u * 16);
-        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+            mxfp4_cp_async_cg_16(sw + (warp / 4) * 4 * 1632 + u * 16, src + u * 16);
         for (int e = e0; e < e1; e += entries) {
             const int n = min(entries, e1 - e);
             if (e != e0) __syncthreads();
@@ -118,23 +120,44 @@ __global__ void __launch_bounds__(256) native_down_staged_kernel(const unsigned 
                                                                  const int32_t* __restrict__ ent_dst,
                                                                  const block_q8_1* __restrict__ hq, NativeExpertLayout L,
                                                                  float* __restrict__ out) {
-    // Staging three entries alongside eight weight rows takes 31,232 bytes.
-    // Three blocks can share an SM. Each row stays staged across all its entries.
+    // Single-stage weight staging (17 KiB) plus three entries (13.5 KiB) keeps 3 blocks/SM; a second weight stage
+    // would push shared memory to 47.5 KiB and drop occupancy to 2 blocks/SM. Weights stream with cp.async.cg (L2-only)
+    // while q8_1 activations keep cp.async.ca.
     constexpr int entries = 3;
     __shared__ alignas(16) uint8_t buf[kStBuf];
     __shared__ alignas(16) uint8_t shq[entries * (kStNff / 32) * 36];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int r = blockIdx.x * 8 + warp;
     uint8_t* wr = buf + warp * kStDnBytes;
-    pdl_wait();
-    const int ng = *n_groups;
+    int ng;
+    int e0_first = 0, e1_first = 0;
+    if constexpr (DEP) {
+        ng = *n_groups;
+        if ((int) blockIdx.y >= ng) return;
+        e0_first = grp_start[blockIdx.y];
+        e1_first = grp_start[blockIdx.y + 1];
+        if (e0_first < e1_first) {
+            const uint8_t* src = reinterpret_cast<const uint8_t*>(grp_ptr[blockIdx.y]) + L.down_off + (size_t) blockIdx.x * kStBuf;
+            for (int u = threadIdx.x; u < kStBuf / 16; u += 256) mxfp4_cp_async_cg_16(buf + u * 16, src + u * 16);
+            mxfp4_cp_async_commit();
+        }
+        pdl_wait();
+        pdl_launch_dependents();
+    } else {
+        pdl_wait();
+        ng = *n_groups;
+    }
     constexpr int hb = kStNff / 32;
     constexpr int kEntBytes = hb * 36;
     for (int g = blockIdx.y; g < ng; g += gridDim.y) {
-        __syncthreads();
-        const uint8_t* src = reinterpret_cast<const uint8_t*>(grp_ptr[g]) + L.down_off + (size_t) blockIdx.x * kStBuf;
-        for (int u = threadIdx.x; u < kStBuf / 16; u += 256) mxfp4_cp_async_ca_16(buf + u * 16, src + u * 16);
-        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+        if (!DEP || g != (int) blockIdx.y) __syncthreads();
+        const int e0 = DEP && g == (int) blockIdx.y ? e0_first : grp_start[g];
+        const int e1 = DEP && g == (int) blockIdx.y ? e1_first : grp_start[g + 1];
+        if (e0 >= e1) continue;   // only the entry loop commits and waits for the weight copies
+        if (!DEP || g != (int) blockIdx.y) {
+            const uint8_t* src = reinterpret_cast<const uint8_t*>(grp_ptr[g]) + L.down_off + (size_t) blockIdx.x * kStBuf;
+            for (int u = threadIdx.x; u < kStBuf / 16; u += 256) mxfp4_cp_async_cg_16(buf + u * 16, src + u * 16);
+        }
         for (int e = e0; e < e1; e += entries) {
             const int n = min(entries, e1 - e);
             if (e != e0) __syncthreads();   // every warp is done with the entries in shared memory

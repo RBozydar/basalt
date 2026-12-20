@@ -183,9 +183,10 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
     const float head_scale = 1.0f / (std::sqrt((float) g_.idx_dim) * std::sqrt((float) g_.idx_heads));
     const auto keys_of_rows = [&](const SdsaCache& sc, int r0, int n) {
         kv_store(w.proj + (size_t) r0 * ld + qd, w.proj + (size_t) r0 * ld + qd + g_.head_dim, ld, pos + r0, n, sc, stream_);
-        idx_prepare(w.iq + (size_t) r0 * g_.idx_heads * g_.idx_dim, w.kw + (size_t) r0 * kwr, kwr, s.k_norm, s.k_norm_b,
-                    g_.idx_eps, pos + r0, n, H, head_scale, sc, w.qf + (size_t) r0 * g_.idx_heads * g_.idx_dim,
-                    w.qw + (size_t) r0 * g_.idx_heads, stream_);
+        idx_prepare_e4m3(w.iq + (size_t) r0 * g_.idx_heads * g_.idx_dim, w.kw + (size_t) r0 * kwr, kwr, s.k_norm, s.k_norm_b,
+                         g_.idx_eps, pos + r0, n, H, head_scale, sc,
+                         reinterpret_cast<uint8_t*>(w.qf) + (size_t) r0 * g_.idx_heads * g_.idx_dim,
+                         w.qw + (size_t) r0 * g_.idx_heads, stream_);
     };
     if (segs_.empty() || state == -1) keys_of_rows(c, 0, rows);
     else
@@ -202,20 +203,31 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
     const float scale = 1.0f / std::sqrt((float) g_.head_dim);
     const bool use_q8 = !prompt_rows(rows);
     const size_t q8_row_bytes = (size_t) g_.n_head * (size_t) (g_.head_dim / 32) * 36;
+    const uint8_t* q8 = reinterpret_cast<const uint8_t*>(w.qf);
     const auto attend = [&](const SdsaCache& sc, int row0, int nrows, int64_t kb) {
-        const int limit = (int) std::max<int64_t>(1, std::min<int64_t>(w.pass, w.score_cap / std::max<int64_t>(kb, 1)));
-        const int pass = !use_q8 && nrows > limit ? sdsa_pass_rows(limit, stream_) : limit;
-        for (int r0 = row0; r0 < row0 + nrows; r0 += pass) {   // the scores' scratch holds a pass
-            const int n = std::min(pass, row0 + nrows - r0);
-            idx_scores(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, g_.top_k, sc, kb, w.scores,
-                       kb, stream_);
-            idx_topk(w.scores, kb, pos + r0, n, g_.top_k, kb, w.sel, w.top_scr, stream_);
-            if (use_q8)
+        const int pass = (int) std::max<int64_t>(1, std::min<int64_t>(w.pass, w.score_cap / std::max<int64_t>(kb, 1)));
+        if (use_q8) {
+            for (int r0 = row0; r0 < row0 + nrows; r0 += pass) {   // the scores' scratch holds a pass
+                const int n = std::min(pass, row0 + nrows - r0);
+                idx_scores_e4m3(q8 + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, g_.top_k, sc, kb,
+                                w.scores, kb, stream_);
+                idx_topk(w.scores, kb, pos + r0, n, g_.top_k, kb, w.sel, w.top_scr, stream_);
                 sdsa_attend_q8_1(w.proj + (size_t) r0 * ld, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, sc, kb,
                                  w.attn_scr, static_cast<uint8_t*>(w.xq) + (size_t) r0 * q8_row_bytes, stream_);
-            else   // a prompt chunk: a block per row, no chunk scratch
-                sdsa_attend_rows(w.proj + (size_t) r0 * ld, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, sc,
-                                 w.att + (size_t) r0 * qd, stream_);
+            }
+        } else {
+            // Collect all rows' top-k picks across score-buffer passes, then launch whole-row attention once for the chunk.
+            if (kb > g_.top_k) {
+                for (int r0 = row0; r0 < row0 + nrows; r0 += pass) {
+                    const int n = std::min(pass, row0 + nrows - r0);
+                    idx_scores_e4m3(q8 + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, g_.top_k, sc, kb,
+                                    w.scores, kb, stream_);
+                    idx_topk(w.scores, kb, pos + r0, n, g_.top_k, kb, w.sel + (size_t) (r0 - row0) * g_.top_k, w.top_scr,
+                             stream_);
+                }
+            }
+            sdsa_attend_rows(w.proj + (size_t) row0 * ld, ld, pos + row0, w.sel, nrows, g_.n_head, g_.top_k, scale, sc,
+                             w.att + (size_t) row0 * qd, stream_);
         }
     };
     if (segs_.empty() || state == -1) {
@@ -226,10 +238,10 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
         int64_t most = 1;
         for (const Seg& sg : segs_) {
             const SdsaCache& sc = seg_cache(sg, state);
-            idx_scores(w.qf + (size_t) sg.row0 * H * g_.idx_dim, w.qw + (size_t) sg.row0 * H, pos + sg.row0, sg.rows, H, g_.top_k,
-                       sc, sg.keys, w.scores, sg.keys, stream_);
-            idx_topk(w.scores, sg.keys, pos + sg.row0, sg.rows, g_.top_k, sg.keys, w.sel + (size_t) sg.row0 * g_.top_k, w.top_scr,
-                     stream_);
+            idx_scores_e4m3(q8 + (size_t) sg.row0 * H * g_.idx_dim, w.qw + (size_t) sg.row0 * H, pos + sg.row0, sg.rows, H,
+                            g_.top_k, sc, sg.keys, w.scores, sg.keys, stream_);
+            idx_topk(w.scores, sg.keys, pos + sg.row0, sg.rows, g_.top_k, sg.keys, w.sel + (size_t) sg.row0 * g_.top_k,
+                     w.top_scr, stream_);
             most = std::max(most, sg.keys);
         }
         const SdsaCache& c0 = seg_cache(segs_[0], state);

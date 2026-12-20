@@ -149,19 +149,44 @@ __global__ void bf16_f32_mmvf_multi_kernel(const float* __restrict__ x, int64_t 
     // A full set of pairs per thread allows the next loads to run ahead of the two FMAs.
     const int end = Pairs ? t + Pairs * BLOCK_SIZE : n_in / 2;
     for (int pair = t; pair < end; pair += BLOCK_SIZE) {
-        float2 in[NT];
+        if constexpr (NT > 8) {
+            // Keep R weight pairs in registers instead of NT activation pairs so R=2, NT=16 reads weights once.
+            float w0[R], w1[R];
 #pragma unroll
-        for (int k = 0; k < NT; ++k)
-            in[k] = k < n_tok ? reinterpret_cast<const float2*>(x + (size_t) k * ldx)[pair] : make_float2(0.f, 0.f);
-#pragma unroll
-        for (int r = 0; r < R; ++r) {
-            if (!Pairs && r0 + r >= n_out) break;
-            const uint32_t weight = reinterpret_cast<const uint32_t*>(w + (size_t) (r0 + r) * n_in)[pair];
-            const float w0 = f32_from_bf16((uint16_t) weight), w1 = f32_from_bf16((uint16_t) (weight >> 16));
+            for (int r = 0; r < R; ++r) {
+                if (Pairs || r0 + r < n_out) {
+                    const uint32_t weight = reinterpret_cast<const uint32_t*>(w + (size_t) (r0 + r) * n_in)[pair];
+                    w0[r] = f32_from_bf16((uint16_t) weight);
+                    w1[r] = f32_from_bf16((uint16_t) (weight >> 16));
+                } else {
+                    w0[r] = w1[r] = 0.f;
+                }
+            }
 #pragma unroll
             for (int k = 0; k < NT; ++k) {
-                acc[r][k] = __fmaf_rn(w0, in[k].x, acc[r][k]);
-                acc[r][k] = __fmaf_rn(w1, in[k].y, acc[r][k]);
+                if (k >= n_tok) break;
+                const float2 inv = reinterpret_cast<const float2*>(x + (size_t) k * ldx)[pair];
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    acc[r][k] = __fmaf_rn(w0[r], inv.x, acc[r][k]);
+                    acc[r][k] = __fmaf_rn(w1[r], inv.y, acc[r][k]);
+                }
+            }
+        } else {
+            float2 in[NT];
+#pragma unroll
+            for (int k = 0; k < NT; ++k)
+                in[k] = k < n_tok ? reinterpret_cast<const float2*>(x + (size_t) k * ldx)[pair] : make_float2(0.f, 0.f);
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                if (!Pairs && r0 + r >= n_out) break;
+                const uint32_t weight = reinterpret_cast<const uint32_t*>(w + (size_t) (r0 + r) * n_in)[pair];
+                const float w0 = f32_from_bf16((uint16_t) weight), w1 = f32_from_bf16((uint16_t) (weight >> 16));
+#pragma unroll
+                for (int k = 0; k < NT; ++k) {
+                    acc[r][k] = __fmaf_rn(w0, in[k].x, acc[r][k]);
+                    acc[r][k] = __fmaf_rn(w1, in[k].y, acc[r][k]);
+                }
             }
         }
     }
@@ -411,17 +436,16 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
         w == nullptr || y == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
         throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi: even n_in/ldx, aligned pointers");
     const cudaStream_t st = (cudaStream_t) stream;
-    // a window wider than one tile: tiles of 8 tokens side by side, two or four weight rows a block (each activation
-    // row read once per block)
-    const unsigned tiles = (unsigned) ((n_tok + 7) / 8);
-    const int rows = tiles >= 4 ? 4 : 2;   // a window of up to 16 tokens: two weight rows a block, so a block reads each activation row once for both
-    if (tiles >= 2 && n_in == 2048 && mmvf_block_size(n_in) == 256) {
+    // a window wider than one tile: 9..16 tokens run in one NT=16 tile (single weight read); larger windows use
+    // tiles of 8 tokens side by side
+    const unsigned tiles8 = (unsigned) ((n_tok + 7) / 8);
+    if (tiles8 >= 2 && n_in == 2048 && mmvf_block_size(n_in) == 256) {
         // one block a tile of eight tokens and RB weight rows (2 blocks/SM -> wave = 2 * sm_count):
         // pick the smallest RB that keeps the grid to one wave, else RB = 32
         const int64_t wave = 2 * (int64_t) sm_count();
-        const int rb = ((n_out + 7) / 8) * (int64_t) tiles <= wave ? 8
-                     : ((n_out + 15) / 16) * (int64_t) tiles <= wave ? 16 : 32;
-        const dim3 g2((unsigned) ((n_out + rb - 1) / rb), tiles);
+        const int rb = ((n_out + 7) / 8) * (int64_t) tiles8 <= wave ? 8
+                     : ((n_out + 15) / 16) * (int64_t) tiles8 <= wave ? 16 : 32;
+        const dim3 g2((unsigned) ((n_out + rb - 1) / rb), tiles8);
         if (rb == 32) launch_pdl(bf16_f32_mmvf_x2048_kernel<32>, g2, dim3(256), 0, st, x, ldx, w, y, ldy, n_tok, (int) n_out);
         else if (rb == 16) launch_pdl(bf16_f32_mmvf_x2048_kernel<16>, g2, dim3(256), 0, st, x, ldx, w, y, ldy, n_tok, (int) n_out);
         else launch_pdl(bf16_f32_mmvf_x2048_kernel<8>, g2, dim3(256), 0, st, x, ldx, w, y, ldy, n_tok, (int) n_out);
@@ -430,10 +454,15 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
             throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_multi launch: ") + cudaGetErrorString(r2));
         return;
     }
+    const bool one_tile16 = n_tok > 8 && n_tok <= 16;
+    const unsigned tiles = one_tile16 ? 1u : tiles8;
+    const int rows = tiles >= 4 ? 4 : 2;
     const dim3 grid((unsigned) ((n_out + rows - 1) / rows), tiles);
 #define MMVF_M(N) case N: \
     if (tiles >= 4) launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8, 4>, grid, dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, \
                                n_tok, (int) n_out); \
+    else if (one_tile16) launch_pdl(bf16_f32_mmvf_multi_kernel<N, 16, 2>, grid, dim3(N), 0, st, x, ldx, w, y, ldy, \
+                                    (int) n_in, n_tok, (int) n_out); \
     else if (tiles > 1) launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8, 2>, grid, dim3(N), 0, st, x, ldx, w, y, ldy, \
                                    (int) n_in, n_tok, (int) n_out); \
     else if (n_tok <= 4) launch_pdl(bf16_f32_mmvf_multi_kernel<N, 4, 2>, grid, dim3(N), 0, st, x, ldx, w, y, ldy, \

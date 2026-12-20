@@ -82,7 +82,8 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     w.go = temp(out, w.xa);
     w.xln = share ? w.xr : f(hidden);
     w.iq = chunk ? w.go : f(idx), w.kw = f((int64_t) R * 16 * ((g.idx_dim + g.idx_heads + 15) / 16));
-    w.qf = chunk ? (pack && w.xa ? w.xa + out : temp(out, w.xr)) : f(idx);
+    const bool qf_in_xa = share && out % 64 == 0 && 2 * out <= hidden;
+    w.qf = chunk ? (qf_in_xa ? (w.xa ? w.xa + out : nullptr) : temp(out, w.xr)) : f(idx);
     w.qw = f((int64_t) R * kIdxMaxHeads);
     w.att = chunk ? scratch : f(att);
     const int64_t wide = std::max<int64_t>({g.n_ff, g.n_ff_exp, (int64_t) g.n_head * g.head_dim, 2 * E});
@@ -113,9 +114,25 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     w.score_cap = std::max<int64_t>((int64_t) std::min(R, kRows) * context, chunk ? (int64_t) 1 << 24 : 0);
     w.pass = batch ? kRows : (int) std::min<int64_t>(R, std::max<int64_t>(kRows, std::min<int64_t>(1024, w.score_cap / g.top_k)));
     w.scores = temp(w.score_cap, w.upd);
-    w.sel = (int32_t*) a((size_t) (batch ? R : w.pass) * g.top_k * 4);   // a batch window's rows' picks side by side
+    // Prompt chunks collect all R rows' top-k indices before one whole-chunk sdsa_attend_rows launch.
+    // Once sdsa_keys finishes its layernorm (w.xln = w.xr), w.xr is dead through sdsa_attend_rows whenever w.qf sits in w.xa.
+    const bool sel_in_xr = chunk && qf_in_xa && (int64_t) R * g.top_k <= hidden;
+    const int64_t sel_rows = (batch || (chunk && (share || (int64_t) R * g.top_k > hidden || out % 64 != 0 || 2 * out > hidden)))
+                                 ? R
+                                 : w.pass;
+    w.sel = sel_in_xr ? reinterpret_cast<int32_t*>(w.xr) : (int32_t*) a((size_t) sel_rows * g.top_k * 4);
     w.attn_scr = a(attn_scratch_bytes(batch ? R : std::min(w.pass, kRows), g.n_head, g.top_k, context));   // windows only: a chunk's rows take sdsa_attend_rows
-    w.top_scr = a(std::max<size_t>(idx_topk_scratch_bytes(batch ? R : w.pass, g.top_k, context), 256));
+    size_t top_bytes = 256;
+    for (int64_t kb = 16384;; kb <<= 1) {
+        const int64_t k = std::min(kb, context);
+        const int n =
+            batch ? w.pass : (int) std::max<int64_t>(1, std::min<int64_t>(w.pass, w.score_cap / std::max<int64_t>(k, 1)));
+        top_bytes = std::max(top_bytes, idx_topk_scratch_bytes(n, g.top_k, k));
+        if (k >= context) break;
+    }
+    // In a prompt chunk, idx_topk finishes all passes before sdsa_attend_rows writes w.att.
+    const bool top_in_att = chunk && share && top_bytes <= (size_t) att * sizeof(float);
+    w.top_scr = top_in_att ? (void*) w.att : a(top_bytes);
     w.io = (int32_t*) a((size_t) 2 * R * 4);
 }
 

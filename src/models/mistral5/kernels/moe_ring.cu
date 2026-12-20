@@ -25,6 +25,25 @@ void check(const char* what) {
 constexpr int kRingThreads = 256;
 constexpr int kWarmBlocks = 64;   // a merge's L2-warming blocks
 
+// Deadlock-free backoff poll for non-leader blocks so only the first host-waiting block polls PCIe at full rate.
+__device__ __forceinline__ bool doorbell_spin_backoff(const uint32_t* flag, uint32_t want, const uint32_t* abort,
+                                                      int abort_every, uint32_t sleep_ns, uint32_t max_sleep_ns) {
+    int until_abort = abort_every;
+    for (;;) {
+        if (bk::doorbell_load_relaxed(flag) == want) {
+            cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_system);
+            return true;
+        }
+        if (abort && --until_abort == 0) {
+            if (bk::doorbell_load_relaxed(abort)) return false;
+            until_abort = abort_every;
+        }
+        __nanosleep(sleep_ns);
+        const uint32_t doubled = sleep_ns << 1;
+        sleep_ns = doubled < max_sleep_ns ? doubled : max_sleep_ns;
+    }
+}
+
 __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* __restrict__ ids, int rows, int k,
                                                                 const unsigned long long* __restrict__ tab,
                                                                 const float* __restrict__ x, int width, int layer, float* x_m,
@@ -98,8 +117,23 @@ __global__ void __launch_bounds__(kRingThreads) moe_merge_kernel(const int32_t* 
     if (e < 0 || tab[e]) return;
     const bool peer = link.has != nullptr && link.has[e];   // the peer card's pair: its flag was waited for (peer_wait)
     __shared__ uint32_t taken;
-    if (threadIdx.x == 0)
-        taken = peer ? load_flag(link.done) >= load_flag(link.sent) : bk::doorbell_spin(&bell->done, *seq, &bell->abort, 8);
+    if (threadIdx.x == 0) {
+        if (peer) {
+            taken = load_flag(link.done) >= load_flag(link.sent);
+        } else {
+            bool leader = true;
+            for (int q = 0; q < p; ++q) {
+                const int eq = ids[q];
+                if (eq >= 0 && !tab[eq] && !(link.has && link.has[eq])) {
+                    leader = false;
+                    break;
+                }
+            }
+            const uint32_t want = *seq;
+            taken = leader ? bk::doorbell_spin(&bell->done, want, &bell->abort, 8)
+                           : doorbell_spin_backoff(&bell->done, want, &bell->abort, 4, 200u, 4000u);
+        }
+    }
     __syncthreads();
     if (!taken) return;
     const float* src = peer ? link.rows : host_rows;

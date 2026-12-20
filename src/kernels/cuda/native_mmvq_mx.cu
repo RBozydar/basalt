@@ -369,6 +369,31 @@ __global__ void __launch_bounds__(512) mx_mmvq_rows_kernel(const uint8_t* __rest
                                               x_col_words, 0, row0, 0, (int) threadIdx.x, s_part, list + (int64_t) c * cap);
 }
 
+template <int CT>
+void launch_mxfp8_ct(const uint8_t* w, const uint32_t* x, float* y, int n_in, int n_out, int ncols, dim3 grid,
+                     unsigned y_tiles, bool narrow_32w, bool wide_32w, bool mid_16w, cudaStream_t s) {
+    if (narrow_32w) {
+        const dim3 grid8((unsigned) (n_out / 8), y_tiles);
+        launch_pdl(mx_mmvq_kernel<46, CT, 32, false, 8>, grid8, dim3(1024), 0, s, w, x, y, n_in, n_out, ncols);
+    } else if (wide_32w) {
+        launch_pdl(mx_mmvq_kernel<46, CT, 32, false, 16>, grid, dim3(1024), 0, s, w, x, y, n_in, n_out, ncols);
+    } else if (mid_16w && n_out == 3072 && n_in == 1536) {
+        // Three full iterations for the short output projection.
+        launch_pdl(mx_mmvq_kernel<46, CT, 16, false, 16, 1536>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, ncols);
+    } else if (mid_16w && n_out == 3072 && (n_in == 12288 || (n_in == 4096 && ncols <= 4))) {
+        // Spread longer rows over more blocks without changing which warps sum a row.
+        const dim3 grid8((unsigned) (n_out / 8), y_tiles);
+        launch_pdl(mx_mmvq_kernel<46, CT, 16, false, 8>, grid8, dim3(512), 0, s, w, x, y, n_in, n_out, ncols);
+    } else if (mid_16w && n_in == 3072) {
+        // Six full iterations per warp. Keep the same two accumulation chains and reduction.
+        launch_pdl(mx_mmvq_kernel<46, CT, 16, false, 16, 3072>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, ncols);
+    } else if (mid_16w) {
+        launch_pdl(mx_mmvq_kernel<46, CT, 16, false, 16>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, ncols);
+    } else {
+        launch_pdl(mx_mmvq_kernel<46, CT, 8, false, 16>, grid, dim3(256), 0, s, w, x, y, n_in, n_out, ncols);
+    }
+}
+
 template <int TY>
 void launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
     if (n_in <= 0 || n_in % (TY == 46 ? 128 : 32) != 0)
@@ -397,38 +422,13 @@ void launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_o
         // - <= 2*sms blocks (nb>=48) or multi-wave rows of nb>=96: 16 warps/block fits 2 blocks/SM in one wave and
         //   widens contiguous per-row bursts without spilling into a partial 32-warp tail wave (a [18432 x 3072] at
         //   T=1: 41.0 -> 38.9 us; [3072 x 1536]: 8.2 -> 6.1 us; a [262144 x 3072] head: 537 -> 500 us).
-        const bool narrow_32w = ct == 1 && nb >= 128 && sms > 0 && blocks <= sms / 4;
+        const bool narrow_32w = ct <= 2 && nb >= 128 && sms > 0 && blocks <= sms / 4;
         const bool wide_32w = ct <= 2 && nb >= 128 && sms > 0 && blocks <= sms;
         const bool mid_16w = ct <= 2 && sms > 0 && ((blocks <= 2 * sms && nb >= 48) || nb >= 96);
         if (ct == 1) {
-            if (narrow_32w) {
-                const dim3 grid8((unsigned) (n_out / 8), (unsigned) y_tiles);
-                launch_pdl(mx_mmvq_kernel<46, 1, 32, false, 8>, grid8, dim3(1024), 0, s, w, x, y, n_in, n_out, ncols);
-            } else if (wide_32w) {
-                launch_pdl(mx_mmvq_kernel<46, 1, 32, false, 16>, grid, dim3(1024), 0, s, w, x, y, n_in, n_out, ncols);
-            } else if (mid_16w && n_out == 3072 && n_in == 1536) {
-                // Three full iterations for the short output projection.
-                launch_pdl(mx_mmvq_kernel<46, 1, 16, false, 16, 1536>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, ncols);
-            } else if (mid_16w && n_out == 3072 && (n_in == 12288 || (n_in == 4096 && ncols <= 4))) {
-                // Spread longer rows over more blocks without changing which warps sum a row.
-                const dim3 grid8((unsigned) (n_out / 8), (unsigned) y_tiles);
-                launch_pdl(mx_mmvq_kernel<46, 1, 16, false, 8>, grid8, dim3(512), 0, s, w, x, y, n_in, n_out, ncols);
-            } else if (mid_16w && n_in == 3072) {
-                // Six full iterations per warp. Keep the same two accumulation chains and reduction.
-                launch_pdl(mx_mmvq_kernel<46, 1, 16, false, 16, 3072>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, ncols);
-            } else if (mid_16w) {
-                launch_pdl(mx_mmvq_kernel<46, 1, 16, false, 16>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, ncols);
-            } else {
-                launch_pdl(mx_mmvq_kernel<46, 1, 8, false, 16>, grid, dim3(256), 0, s, w, x, y, n_in, n_out, ncols);
-            }
+            launch_mxfp8_ct<1>(w, x, y, n_in, n_out, ncols, grid, (unsigned) y_tiles, narrow_32w, wide_32w, mid_16w, s);
         } else if (ct == 2) {
-            if (wide_32w) {
-                launch_pdl(mx_mmvq_kernel<46, 2, 32, false, 16>, grid, dim3(1024), 0, s, w, x, y, n_in, n_out, ncols);
-            } else if (mid_16w) {
-                launch_pdl(mx_mmvq_kernel<46, 2, 16, false, 16>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, ncols);
-            } else {
-                launch_pdl(mx_mmvq_kernel<46, 2, 8, false, 16>, grid, dim3(256), 0, s, w, x, y, n_in, n_out, ncols);
-            }
+            launch_mxfp8_ct<2>(w, x, y, n_in, n_out, ncols, grid, (unsigned) y_tiles, narrow_32w, wide_32w, mid_16w, s);
         } else {
             launch_pdl(mx_mmvq_kernel<46, 4, 8, false, 16>, grid, dim3(256), 0, s, w, x, y, n_in, n_out, ncols);
         }

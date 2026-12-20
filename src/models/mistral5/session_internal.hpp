@@ -23,6 +23,7 @@
 
 #include <limits>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -82,6 +83,8 @@ struct Drafts {
     std::map<uint64_t, core::CapturedGraph> graphs;
     std::set<uint64_t> direct;
     int pending = 0;
+    uint64_t batch_generation = 0;   // zero for a solo chain
+    int batch_row = 0;
 };
 
 /// What every session's work shares (they run on one stream, one call at a time): a session window's scratch (kRows rows),
@@ -95,11 +98,15 @@ struct BatchScratch {
     float* logits = nullptr;      // [rows][V]
     int32_t* io_h = nullptr;      // pinned [kStage][2][rows]
     /// The slots' drafts in one chain (draft_batch), a row a slot, on w and the logits: each step's positions, tokens and
-    /// picks [2 kMaxDrafts + 1][slots] (and their pinned staging), the first step's states, the block's rows, the picks' log
-    /// probabilities [kMaxDrafts][slots][kLogprobStride].
+    /// picks [2 n + 1][rows] and the first step's states. The head writes one probability per pick with a draft map,
+    /// otherwise kLogprobStride floats. Pinned io_h returns probabilities then picks, each [kMaxDrafts][rows].
     struct {
         int32_t *io = nullptr, *io_h = nullptr;
         float *hin = nullptr, *cat = nullptr, *x = nullptr, *res = nullptr, *lp = nullptr, *lp_scr = nullptr;
+        // One chain in flight. Its first draft_end waits for both packed results in io_h.
+        uint64_t generation = 0;
+        int rows = 0;
+        std::optional<cudaError_t> completion;
     } dr;
     cudaEvent_t stage_ev[kStage] = {};
     const uint8_t** row_kv = nullptr;     // device [sparse attention layers + the MTP block][kBatchCap]: each row's cache
@@ -139,7 +146,8 @@ public:
     int max_window() const override { return m_.drafts() > 0 ? m_.drafts() + 1 : 1; }
     int max_verify_window() const override { return kRows; }
     bool copy_drafts() const override { return true; }
-    std::pair<int, int> routed_experts() const override { return {g_.n_used, g_.n_expert}; }
+    std::pair<int, int> routed_experts() const override { return {g_.n_expert, g_.n_used}; }
+    bool sequential_drafter() const override { return m_.mtp(); }
     // the rounds shaped by what they measured: a draft row runs where the round's cost model says it pays (the drafter's
     // history follows every kept row, drafted or not)
     bool measured_rounds() const override { return true; }
@@ -258,6 +266,7 @@ private:
     // session_mtp.cpp
     bool mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, const float* h, std::string& err);
     void draft_chain(int n, int64_t keys);
+    void draft_block(Work& w, float* x, float* res, int rows, const int32_t* pos, int64_t keys);
     /// The checks before a chain of `n` drafts at `pos` (its state settled to pos): the drafts it can make (0: none).
     model::Result draft_ready(int64_t pos, int& n);
     void draft_rows(int rows, int n, int64_t keys);

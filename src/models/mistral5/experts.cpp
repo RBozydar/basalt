@@ -4,6 +4,7 @@
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/kernels/cpu/pool_balance.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/cpu.hpp"
@@ -393,6 +394,12 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     p.off = true;
     if (p.off) {
         p.server = std::thread([&p] { p.serve(); });
+        const platform::CpuTopology topo = platform::detect_cpu_topology(true);
+        if (!topo.is_hybrid && topo.host_core >= 0 && tier.pool()->workers() > 1) {
+            const auto l3 = platform::cpu_l3_groups(/*respect_affinity=*/true);
+            if (!cpu::plan_single_l3_worker_cores(tier.pool()->workers(), l3, topo.worker_cores, topo.host_core).empty())
+                (void) platform::pin_thread_to_cpus(p.server, {topo.host_core});
+        }
         basalt::log::info("basalt mistral5", "experts: the card's from its tables, the others through the doorbell (%d pool workers%s)",
                           tier.pool()->workers(), tier.peer() ? ", beside the second card's" : "");
     }

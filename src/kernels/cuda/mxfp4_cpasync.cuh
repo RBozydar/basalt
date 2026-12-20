@@ -1,7 +1,7 @@
 // src/kernels/cuda/mxfp4_cpasync.cuh - cp.async shared-memory MXFP4 grouped expert decode kernels.
 //
 // Each 16-block MXFP4 slice is 272 bytes (17 x 16 bytes), so any row whose length is a multiple of 512 elements
-// streams into per-warp shared memory via 16-byte cp.async.ca copies while q8_1 activations stay in L1 and registers.
+// streams into per-warp shared memory via 16-byte cp.async.cg copies (L2-only) while q8_1 activations stay in L1 and registers.
 // Every lane executes the same call indices and warp reduction tree as row_dot_multi, preserving bitwise identity.
 #pragma once
 
@@ -16,6 +16,11 @@ namespace {
 __device__ __forceinline__ void mxfp4_cp_async_ca_16(void* smem_ptr, const void* glob_ptr) {
     const unsigned smem_addr = static_cast<unsigned>(__cvta_generic_to_shared(smem_ptr));
     asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" ::"r"(smem_addr), "l"(glob_ptr));
+}
+
+__device__ __forceinline__ void mxfp4_cp_async_cg_16(void* smem_ptr, const void* glob_ptr) {
+    const unsigned smem_addr = static_cast<unsigned>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(smem_addr), "l"(glob_ptr));
 }
 
 __device__ __forceinline__ void mxfp4_cp_async_commit() {
@@ -89,8 +94,8 @@ __device__ __forceinline__ void mxfp4_gu_rows2_pass(const uint8_t* __restrict__ 
         s1[c] = 0.0f;
     }
     __syncwarp();
-    if (lane < 17) mxfp4_cp_async_ca_16(sw_w + lane * 16, wr0 + lane * 16);
-    if (lane < 17) mxfp4_cp_async_ca_16(sw_w + 272 + lane * 16, wr1 + lane * 16);
+    if (lane < 17) mxfp4_cp_async_cg_16(sw_w + lane * 16, wr0 + lane * 16);
+    if (lane < 17) mxfp4_cp_async_cg_16(sw_w + 272 + lane * 16, wr1 + lane * 16);
     mxfp4_cp_async_commit();
     for (int p = 0; p < n_passes; ++p) {
         const int cur = p & 1;
@@ -98,8 +103,8 @@ __device__ __forceinline__ void mxfp4_gu_rows2_pass(const uint8_t* __restrict__ 
         if (p + 1 < n_passes) {
             uint8_t* ds = sw_w + nxt * 544;
             const size_t po = static_cast<size_t>(p + 1) * 272;
-            if (lane < 17) mxfp4_cp_async_ca_16(ds + lane * 16, wr0 + po + lane * 16);
-            if (lane < 17) mxfp4_cp_async_ca_16(ds + 272 + lane * 16, wr1 + po + lane * 16);
+            if (lane < 17) mxfp4_cp_async_cg_16(ds + lane * 16, wr0 + po + lane * 16);
+            if (lane < 17) mxfp4_cp_async_cg_16(ds + 272 + lane * 16, wr1 + po + lane * 16);
             mxfp4_cp_async_commit();
             mxfp4_cp_async_wait<1>();
         } else {
@@ -239,12 +244,12 @@ __device__ __forceinline__ void mxfp4_down_cpasync_stage(int bx, int by, int gy,
 #pragma unroll
         for (int i = 0; i < kFull; ++i) {
             const int u = i * 32 + lane;
-            mxfp4_cp_async_ca_16(sw_w + u * 16, src + u * 16);
+            mxfp4_cp_async_cg_16(sw_w + u * 16, src + u * 16);
         }
         if constexpr (kRem > 0) {
             if (lane < kRem) {
                 const int u = kFull * 32 + lane;
-                mxfp4_cp_async_ca_16(sw_w + u * 16, src + u * 16);
+                mxfp4_cp_async_cg_16(sw_w + u * 16, src + u * 16);
             }
         }
         mxfp4_cp_async_commit();
@@ -317,7 +322,7 @@ __global__ void __launch_bounds__(256, 4) native_down_mxfp4_cpasync_kernel(
 // 16-byte boundary (51 cp.async copies). Lane l takes calls l and l + 32 of each row (blocks l / 2 and 16 + l / 2, the
 // second for l < 16), in row_dot_multi's order and warp tree, so the bits are native_gu_multi_kernel's.
 __device__ __forceinline__ void mxfp4_pair24_copy(const uint8_t* __restrict__ wpair, uint8_t* __restrict__ sw, int lane) {
-    for (int u = lane; u < 51; u += 32) mxfp4_cp_async_ca_16(sw + u * 16, wpair + u * 16);
+    for (int u = lane; u < 51; u += 32) mxfp4_cp_async_cg_16(sw + u * 16, wpair + u * 16);
 }
 
 template<int NC, bool EXACT_N>

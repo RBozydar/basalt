@@ -387,11 +387,14 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         u.tail = 0;
         native_down_rows(u, blob, act, nt, ff, r0, r1);
         const float c = f.relu2_cap;
+        const bool fin_c = std::isfinite(c);
+        const float sat = fin_c ? 10.0f * c : INFINITY;
         for (int t = 0; t < nt; ++t)
             for (int r = r0; r < r1; ++r) {
-                // The positive cap preserves the sign. A nonpositive row squares to +0 after ReLU.
+                // The positive cap preserves the sign. A nonpositive row squares to +0 after ReLU,
+                // and x >= 10 * c saturates tanhf(x / c) to exactly 1.0f in float32.
                 const float x = ff[t][r];
-                const float v = x <= 0.f && std::isfinite(c) ? 0.f : c * std::tanh(x / c);
+                const float v = !fin_c ? c * std::tanh(x / c) : x <= 0.f ? 0.f : (x >= sat ? c : c * std::tanh(x / c));
                 ff[t][r] = v * v;
             }
         return;
