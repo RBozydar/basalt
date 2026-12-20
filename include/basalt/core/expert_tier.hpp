@@ -508,7 +508,7 @@ private:
     /// the copies (a placement the next lookup sees whatever the timing).
     bool restore(bool ranked_too);
     void restore_enqueue(bool ranked_too);
-    bool bulk_place(int layer, int e);
+    bool bulk_place(int layer, int e, int rank);
     bool base_ready();
     bool finish_bulk();
     bool pinned(int layer, int e) const { return ram_idx_[(size_t) layer * n_expert_ + e] >= 0; }
@@ -617,6 +617,7 @@ private:
         int layer = 0;
         int expert = 0;
         int32_t slot = -1;
+        int rank = -1;   ///< profile rank for a seed, -1 for a recalled expert
     };
     std::vector<BulkPending> bulk_pending_; ///< whole-expert bulk copies queued on copy_stream_ by restore/seed_copies
     bool base_zero_pending_ = false;        ///< base arena zeroed on stream 0, not yet synced against copy_stream_

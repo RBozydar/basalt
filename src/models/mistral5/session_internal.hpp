@@ -162,6 +162,9 @@ public:
     size_t cells_bytes(int64_t positions) const override { return (size_t) positions * (size_t) cs_; }
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
+    bool copies_cells() const override;
+    bool can_copy_cells_from(const model::ModelSession& from, int64_t positions) const override;
+    model::Result copy_cells_from(model::ModelSession& from, int64_t positions) override;
     int batch_rows() const override { return m_.batch_rows(); }
 
     // session_mtp.cpp
@@ -307,6 +310,18 @@ private:
     int head_rows_ = 0;
     int64_t lookups_ = 0;
     PromptPath* prompt_ = nullptr;
+    struct CellStage {
+        static constexpr size_t kBufBytes = 16u << 20;
+        uint8_t* buf[2] = {};
+        cudaEvent_t ev[2] = {};
+        CellStage() = default;
+        CellStage(const CellStage&) = delete;
+        CellStage& operator=(const CellStage&) = delete;
+        ~CellStage();
+        bool ensure();
+        void release();
+    };
+    CellStage cell_stage_;
     std::vector<Seg> segs_;                  // the leader's, while a batch window is staged and run
     bool any_head_ = false;
 };

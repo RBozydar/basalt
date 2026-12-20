@@ -123,4 +123,48 @@ inline std::vector<std::vector<int>> plan_l3_worker_groups(int n_workers, int ho
     return plan;
 }
 
+/// Plans 1:1 physical-core masks for `n_workers` pool threads on a single-L3 (non-hybrid) CPU.
+///
+/// Returns one single-CPU list per worker taken from `worker_cores` (one logical CPU per physical core excluding
+/// `host_core`, respecting process affinity), or an empty vector when this does not apply (multi-L3 or missing L3
+/// topology, degenerate worker count, or worker count exceeding `worker_cores`).
+inline std::vector<std::vector<int>> plan_single_l3_worker_cores(int n_workers,
+                                                                 const std::vector<std::vector<int>>& l3_groups,
+                                                                 const std::vector<int>& worker_cores,
+                                                                 int host_core = -1) {
+    if (n_workers <= 1 || l3_groups.empty() || worker_cores.size() < (size_t) n_workers) return {};
+
+    int max_cpu = host_core;
+    for (int c : worker_cores)
+        if (c > max_cpu) max_cpu = c;
+    if (max_cpu < 0) return {};
+
+    std::vector<char> allowed((size_t) max_cpu + 1, 0);
+    for (int c : worker_cores)
+        if (c >= 0) allowed[(size_t) c] = 1;
+    if (host_core >= 0) allowed[(size_t) host_core] = 1;
+
+    int active_groups = 0;
+    for (const auto& g : l3_groups) {
+        bool has_allowed = false;
+        for (int c : g) {
+            if (c >= 0 && (size_t) c < allowed.size() && allowed[(size_t) c]) {
+                has_allowed = true;
+                break;
+            }
+        }
+        if (has_allowed && ++active_groups > 1) return {};
+    }
+    if (active_groups != 1) return {};
+
+    std::vector<std::vector<int>> plan;
+    plan.reserve((size_t) n_workers);
+    for (int i = 0; i < n_workers; ++i) {
+        const int c = worker_cores[(size_t) i];
+        if (c < 0) return {};
+        plan.push_back({c});
+    }
+    return plan;
+}
+
 }  // namespace basalt::kernels::cpu

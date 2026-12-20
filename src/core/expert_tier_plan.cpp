@@ -35,17 +35,15 @@ bool ExpertTier::recalled() const {
     return false;
 }
 
-bool ExpertTier::bulk_place(int layer, int e) {
+bool ExpertTier::bulk_place(int layer, int e, int rank) {
     if (bulk_submit_failed_ || !pinned(layer, e)) return false;
     const uint64_t bytes = blob_bytes_at(layer, e);
-    ++tick_;
     uint64_t best = ~0ull;
     const int32_t slot = oldest_slot(layer, /*homes_too=*/false, best, bytes);
     if (slot < 0 || owner_[(size_t) slot] >= 0) return false;
-    bulk_pending_.push_back({layer, e, slot});
+    bulk_pending_.push_back({layer, e, slot, rank});
     owner_[(size_t) slot] = e;
     busy_[(size_t) slot] = 1;
-    stamp_[(size_t) layer * n_expert_ + e] = tick_;
     uint8_t* dst = const_cast<uint8_t*>(slot_ptr(slot));
     if (const cudaError_t ce = cudaMemcpyAsync(dst, blob_of(layer, e), bytes, cudaMemcpyHostToDevice, copy_stream_);
         ce != cudaSuccess) {
@@ -76,14 +74,18 @@ bool ExpertTier::finish_bulk() {
     const bool ok = base_ok && !bulk_submit_failed_ && ce == cudaSuccess;
     if (ok) {
         for (const BulkPending& b : bulk_pending_) {
-            res_[(size_t) b.layer * n_expert_ + b.expert] = b.slot;
+            const size_t idx = (size_t) b.layer * n_expert_ + b.expert;
+            res_[idx] = b.slot;
+            // Rank cold seeds below all lookups and preserve recency across a restore.
+            if (b.rank >= 0 && !stamp_[idx]) stamp_[idx] = (uint64_t) (n_expert_ - b.rank);
             busy_[(size_t) b.slot] = 0;
         }
+        for (size_t l = 0; l < recall_.size(); ++l)
+            std::erase_if(recall_[l], [&](int32_t e) { return res_[l * n_expert_ + e] >= 0 || !pinned((int) l, e); });
     } else {
         // A submitted copy need not have landed. Keep the host source and recall entry, and retire the reservation.
         const int64_t nb = base_slots();
         for (const BulkPending& b : bulk_pending_) {
-            recall(b.layer, b.slot, 1);
             owner_[(size_t) b.slot] = -1;
             busy_[(size_t) b.slot] = 0;
             // Empty slots within an arena retained after a failed copy must again contain finite zero padding.
@@ -130,34 +132,18 @@ void ExpertTier::restore_enqueue(bool ranked_too) {
                 if (owner_[(size_t) s] == e) return true;
             return false;
         };
-        const auto place = [&](int e) {
+        // Keep the recall order until the copies land. A smaller expert may still fit after a larger one fails.
+        const bool sized = !base_cap_.empty() || !ext_cap_.empty();
+        const auto place = [&](int e, int rank) {
             if (!pinned(l, e) || held(e)) return true;
-            if (!bulk_place(l, e)) return false;
+            if (!bulk_place(l, e, rank)) return sized && !bulk_submit_failed_;
             --empty;
             return true;
         };
-        std::vector<int32_t>& r = recall_[(size_t) l];
-        if (base_cap_.empty() && ext_cap_.empty()) {
-            size_t used = 0;
-            for (; used < r.size() && empty > 0; ++used)
-                if (!place(r[used])) break;
-            r.erase(r.begin(), r.begin() + (ptrdiff_t) used);
-            for (int k = 0; ranked_too && k < n_expert_ && empty > 0; ++k)
-                if (!place(ranked(l, k))) break;
-        } else {
-            // With multi-class VRAM slots, a larger expert may find no empty fitting slot while smaller empty slots remain:
-            // never let restore() evict an already-resident expert; bulk_place only takes empty fitting slots.
-            std::vector<int32_t> keep_rem;
-            for (int32_t e : r) {
-                if (!pinned(l, e) || held(e)) continue;
-                if (empty <= 0 || !place(e)) keep_rem.push_back(e);
-            }
-            r = std::move(keep_rem);
-            for (int k = 0; ranked_too && k < n_expert_ && empty > 0; ++k) {
-                const int e = ranked(l, k);
-                if (pinned(l, e) && !held(e)) (void) place(e);
-            }
-        }
+        for (int32_t e : recall_[(size_t) l])
+            if (empty == 0 || !place(e, -1)) break;
+        for (int k = 0; ranked_too && k < n_expert_ && empty > 0; ++k)
+            if (!place(ranked(l, k), k)) break;
     }
 }
 
@@ -310,6 +296,7 @@ int64_t ExpertTier::live_base() const {
 
 void ExpertTier::keep_hottest(const std::vector<int64_t>& keep, const uint8_t* save_end, int staged_layers) {
     const bool scratch = save_end != nullptr;
+    if (recall_.empty()) recall_.resize((size_t) n_layers_);
     if (scratch && !lent_bytes_) lent_copies_.assign((size_t) n_layers_ * n_expert_, nullptr);
     const int64_t nb = base_slots();
     std::vector<int32_t> held;
@@ -334,11 +321,15 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep, const uint8_t* s
                 tier_failed_ = true;
             }
         };
+        // A prior loan may name experts since promoted again. Record only the owners this loan displaces.
+        auto& pending = recall_[(size_t) l];
+        std::erase_if(pending, [&](int32_t e) { return res_[base + e] >= 0; });
         uint8_t* vacant = nullptr;
         auto move_slot = [&](int32_t src, int32_t dst) {
             const int e = owner_[(size_t) src], old = owner_[(size_t) dst];
             uint8_t* to = const_cast<uint8_t*>(slot_ptr(dst));
             if (old >= 0) {
+                pending.push_back(old);   // the tail scan sorts these too, after all moves
                 // For equal-sized slots the previous move left a slot free on the same stream. Save the
                 // displaced copy there without making it resident or changing the order of later refills.
                 if (vacant && (vacant < save_end || l < staged_layers)) {

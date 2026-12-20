@@ -43,6 +43,16 @@ size_t input_bytes(const Geometry& g, int64_t rows, bool share) {
     return share ? std::max({dense, latent, bf}) : dense + latent + bf;
 }
 
+uint64_t buffer_bytes_for(const Geometry& g, int64_t context, int rows, bool share) {
+    const int64_t R = rows, P = R * g.n_used;
+    uint64_t sum = prompt_work_bytes(g, rows, context, share);
+    sum += input_bytes(g, R, share);
+    sum += 16 + bk::moe_sort_scratch((int) P, g.n_expert) + 2 * (uint64_t) (g.n_expert + 1) * 4 + 3 * (uint64_t) P * 4 + 6 * 256;
+    sum += 2 * (uint64_t) g.n_moe * g.n_expert * sizeof(void*);
+    sum += kBlasWorkspace;
+    return sum + 32 * kMiB;   // the allocations' granules
+}
+
 }  // namespace
 
 static_assert(PromptPath::kMaxChunk == kGridRows, "a grid chunk is one chunk of the prompt path");
@@ -148,20 +158,14 @@ bool PromptPath::init(std::string& err) {
 
 // Placement budget before sharing buffers (the staging apart).
 uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows) {
-    const int64_t R = rows, P = R * g.n_used;
-    uint64_t sum = prompt_work_bytes(g, rows, context, false);
-    sum += input_bytes(g, R, false);
-    sum += 16 + bk::moe_sort_scratch((int) P, g.n_expert) + 2 * (uint64_t) (g.n_expert + 1) * 4 + 3 * (uint64_t) P * 4 + 6 * 256;
-    sum += 2 * (uint64_t) g.n_moe * g.n_expert * sizeof(void*);
-    sum += kBlasWorkspace;
-    return sum + 32 * kMiB;   // the allocations' granules
+    return buffer_bytes_for(g, context, rows, false);
 }
 
 uint64_t PromptPath::reserve_bytes(const Geometry& g, int64_t context) {
     return buffer_bytes(g, context, kHomeChunk) + kMargin;
 }
 
-uint64_t PromptPath::work_bytes(int rows) const { return buffer_bytes(m_.geo(), m_.context(), rows); }
+uint64_t PromptPath::work_bytes(int rows) const { return buffer_bytes_for(m_.geo(), m_.context(), rows, true); }
 
 void* PromptBuffers::take(size_t bytes, bool& ok) {
     if (!ok) return nullptr;
@@ -232,7 +236,7 @@ void PromptPath::free_all() {
     hold_ = false;
 }
 
-int PromptPath::pass_limit() const { return kPassChunks; }
+int PromptPath::pass_limit() const { return began_ && rows_ == kMaxChunk ? std::max(1, pass_cap()) : kPassChunks; }
 
 void PromptPath::use(int s) {
     w_->streams = pass_streams_[(size_t) s];
@@ -262,26 +266,31 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         windows = true;
         return true;
     };
-    const auto most_off = [&] {
-        int most = 0;
+    int most = 0;
+    uint64_t off_bytes = 0;
+    const auto count_off = [&] {
+        most = 0;
+        off_bytes = 0;
         for (int l = 0; l < NL; ++l) {
             int n = 0;
             for (int e = 0; e < NE; ++e) n += tier->locate(l, e).dev == nullptr;
             most = std::max(most, n);
+            off_bytes += (uint64_t) n * slot;
         }
-        return most;
     };
-    // the room: the buffers, and two layers' staging of the experts off the card, which grows as the tier lends
+    // the room: the aliased buffers, and two layers' staging of the experts off the card, which grows as the tier lends
     uint64_t own = work_bytes(rows_) + kMargin;
-    const auto savings = [&] {
-        const uint64_t budget = prompt_work_bytes(g, rows_, m_.context(), false) + input_bytes(g, rows_, false);
-        const uint64_t used = prompt_work_bytes(g, rows_, m_.context(), true) + input_bytes(g, rows_, true);
-        return budget > used ? budget - used : 0;
-    };
     const int staged_layers = tier->peers().empty() ? 4 : 2;
-    int most = most_off();
+    count_off();
     // the streams of the chunks beside the first one of a pass (a pass copies each layer's experts in once for all of them)
-    uint64_t extra = most > 0 ? (uint64_t) (std::min(pass_limit(), (rows + rows_ - 1) / rows_) - 1) * rows_ * pass_row_bytes(g) : 0;
+    const uint64_t chunk_bytes = (uint64_t) rows_ * pass_row_bytes(g);
+    int extra_chunks = 0;
+    if (most > 0 && rows > rows_) {
+        const int want_extra = std::min(pass_limit(), (rows + rows_ - 1) / rows_) - 1;
+        // Lend for extra pass chunks only while off-card expert bytes amortize the extra loan.
+        while (extra_chunks < want_extra && off_bytes > (uint64_t) (extra_chunks + 1) * chunk_bytes) ++extra_chunks;
+    }
+    uint64_t extra = (uint64_t) extra_chunks * chunk_bytes;
     for (int round = 0;; ++round) {
         const uint64_t need = own + extra + 2 * (uint64_t) most * slot;   // above the tier's floor
         size_t free_b = 0, total_b = 0;
@@ -295,15 +304,17 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         // lending takes the deepest slots first, so the staging grows only once the layers with the fewest copies give
         // some up: each round asks for what the experts off the card need by then
         const uint64_t short_b = need - avail;
-        // The launch margin stays outside the buffers. Keep displaced copies there too,
-        // subject to the untouched range after the actual allocations.
-        const bool lent = round < 8 && tier->partial_lend() && tier->lend(need, true, savings() + kMargin, staged_layers);
+        // The launch margin and aliased input scratch stay unused at the start of the loan.
+        // Keep displaced copies there, subject to the untouched range after the actual allocations.
+        const uint64_t preserve = kMargin + input_bytes(g, rows_, true);
+        const bool lent = round < 8 && tier->partial_lend() && tier->lend(need, true, preserve, staged_layers);
         if (tier->tier_failed()) {
             err = "could not move the expert copies for the prompt";
             return false;
         }
-        if (!lent && extra > 0) {   // the extra chunks' streams are only worth the room the card can give for them
-            extra = 0;
+        if (!lent && extra_chunks > 0) {   // step down extra pass chunks before shrinking rows_
+            --extra_chunks;
+            extra = (uint64_t) extra_chunks * chunk_bytes;
             round = -1;
             continue;
         }
@@ -321,7 +332,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             return fallback();
         }
         tier->settle();
-        most = most_off();
+        count_off();
     }
     // The chunks keep the single-chunk row boundaries (each takes the rows one chunk after the other would), so a pass of
     // several reads the same numbers. Their streams were lent room above where the tier could give it; else the room left.
@@ -340,10 +351,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     }
     if (!m_.experts()->prompt_begin(st, err) || cudaStreamSynchronize(st) != cudaSuccess) return false;
     bufs_.base = tier->lent_data();
-    // If sharing saves the entire loan, the allocations fit outside it. Protect even its last slot.
     const uint64_t loan = tier->lent_bytes();
-    const bool protect = loan && loan <= savings();
-    bufs_.left = protect ? 0 : loan;
+    bufs_.left = loan;
     stage_n_ = most;
     const cudaError_t status = alloc_all();
     if (status != cudaSuccess) {
@@ -373,7 +382,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
                           "pass)", pass_cap(), rows_);
     bk::NativeExpertLayout L = bk::native_expert_layout(kTypeMxfp4, kTypeMxfp4, g.n_latent, g.n_ff_exp);
     bk::native_expert_gateless(L, g.clamp);
-    const uint64_t untouched = protect ? loan : bufs_.left;
+    const uint64_t untouched = bufs_.left;
     int reused = 0, ready = 0;
     ram_.assign((size_t) NL, {});
     std::vector<const void*> up((size_t) NL * NE), dn((size_t) NL * NE);
@@ -457,7 +466,8 @@ bool PromptPath::end(cudaStream_t st, std::string& err) {
 
 uint64_t PromptPath::held_bytes() const {
     if (!began_) return 0;
-    return work_bytes(rows_) + (staging_ ? staging_bytes() : 0);
+    const uint64_t extra = pass_streams_.size() > 1 ? (uint64_t) (pass_streams_.size() - 1) * rows_ * pass_row_bytes(m_.geo()) : 0;
+    return work_bytes(rows_) + extra + (staging_ ? staging_bytes() : 0);
 }
 
 bool PromptPath::restore_tier(cudaStream_t st, std::string& err) {

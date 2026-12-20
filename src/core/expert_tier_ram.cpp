@@ -187,6 +187,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
 
 bool ExpertTier::attach(std::string& err) {
     if (!land_ram(err)) return false;
+    tick_ = (uint64_t) n_expert_;   // reserve the first stamps for profile ranks, including later seeds
     if (homes_.main == 0 && !seed_copies(0, /*base_shares=*/true)) {
         err = s_.name + ": failed to seed the VRAM expert tier";
         return false;
@@ -588,7 +589,7 @@ void ExpertTier::seed_copies_enqueue(int64_t n_each, bool base_shares) {
         for (int64_t r = 0, placed = 0; r < n_expert_ && placed < n; ++r) {
             const int e = ranked(l, (int) r);
             if (!pinned(l, e) || res_[(size_t) l * n_expert_ + e] >= 0) continue;
-            if (!bulk_place(l, e)) {
+            if (!bulk_place(l, e, (int) r)) {
                 if (sized) continue;
                 break;
             }

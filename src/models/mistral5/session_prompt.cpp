@@ -55,15 +55,11 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
         if (S == 1) body(w, rows, 0, keys_of(pos0 + rows - 1), false);
         bool stopped = false;
         for (int bi = 0; S > 1 && bi < (int) m_.blocks().size(); ++bi) {
-            // The host runs well ahead of the card, so a stop is looked for every few blocks after the card has caught up
-            // (it is idle for the time the next launches take). A stopped pass leaves the session stale, as a stop between
-            // passes does: nothing continues from it.
-            if (stop_ && *stop_ && bi > 0 && bi % kStopEvery == 0) {
-                cudaStreamSynchronize(stream_);
-                if ((*stop_)()) {
-                    stopped = true;
-                    break;
-                }
+            // Check for cancellation on the host without draining the stream. A stopped pass
+            // leaves the session stale, as a stop between passes does: nothing continues from it.
+            if (stop_ && *stop_ && bi > 0 && bi % kStopEvery == 0 && (*stop_)()) {
+                stopped = true;
+                break;
             }
             for (int s = 0; s < S; ++s) {
                 prompt_->use(s);
@@ -73,9 +69,13 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
         }
         prompt_->hold(false);
         if (stopped) {
-            cudaStreamSynchronize(stream_);
+            const cudaError_t e = cudaStreamSynchronize(stream_);
             prompt_->use(0);
             rows = 0;
+            if (e != cudaSuccess) {
+                err = std::string("CUDA: ") + cudaGetErrorString(e);
+                return false;
+            }
             return true;
         }
         for (int s = 0; s < S; ++s) {

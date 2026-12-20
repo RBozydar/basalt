@@ -148,8 +148,9 @@ ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity)
         std::vector<int> allowed = topo_.worker_cores;
         if (topo_.host_core >= 0) allowed.push_back(topo_.host_core);
         const int hcpu = basalt::platform::current_cpu();
-        const auto plan = plan_l3_worker_groups(n_, hcpu >= 0 ? hcpu : topo_.host_core,
-                                                basalt::platform::cpu_l3_groups(), allowed);
+        const auto l3 = basalt::platform::cpu_l3_groups(/*respect_affinity=*/true);
+        auto plan = plan_l3_worker_groups(n_, hcpu >= 0 ? hcpu : topo_.host_core, l3, allowed);
+        if (plan.empty()) plan = plan_single_l3_worker_cores(n_, l3, topo_.worker_cores, topo_.host_core);
         for (size_t i = 0; i < plan.size(); ++i)
             (void) basalt::platform::pin_thread_to_cpus(threads_[i], plan[i]);
     }

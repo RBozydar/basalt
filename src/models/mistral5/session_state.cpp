@@ -13,7 +13,9 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
+#include <vector>
 
 namespace basalt::models::mistral5 {
 
@@ -196,8 +198,43 @@ model::Result Session::running_restored(int64_t pos, const uint8_t*) {
     return {};
 }
 
+Session::CellStage::~CellStage() { release(); }
+
+void Session::CellStage::release() {
+    for (int i = 0; i < 2; ++i) {
+        if (ev[i]) {
+            (void) cudaEventDestroy(ev[i]);
+            ev[i] = nullptr;
+        }
+        if (buf[i]) {
+            (void) cudaFreeHost(buf[i]);
+            buf[i] = nullptr;
+        }
+    }
+}
+
+bool Session::CellStage::ensure() {
+    if (buf[0] && buf[1] && ev[0] && ev[1]) return true;
+    for (int i = 0; i < 2; ++i) {
+        if (!buf[i] && cudaHostAlloc((void**) &buf[i], kBufBytes, cudaHostAllocDefault) != cudaSuccess) {
+            buf[i] = nullptr;
+            (void) cudaGetLastError();
+            release();
+            return false;
+        }
+        if (!ev[i] && cudaEventCreateWithFlags(&ev[i], cudaEventDisableTiming) != cudaSuccess) {
+            ev[i] = nullptr;
+            (void) cudaGetLastError();
+            release();
+            return false;
+        }
+    }
+    return true;
+}
+
 model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
     if (positions < 0 || positions > backed_) return {model::Status::Error, "mistral5: positions that were never run"};
+    const core::OnDevice on(m_.device());
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
     kv.clear();
     core::ConversationKv k;
@@ -205,26 +242,137 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
     k.page_size = 1;
     k.cells = positions;
     k.head_dim = cs_;
-    k.k.resize_for_overwrite((size_t) positions * (size_t) cs_);
-    if (!k.k.visit(0, k.k.size(), [&](uint8_t* p, size_t n, size_t at) {
-            return core::device_copy(p, cells_ + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;
-        }))
-        return {model::Status::Error, "mistral5: reading the cells back failed"};
+    const size_t total = (size_t) positions * (size_t) cs_;
+    k.k.resize_for_overwrite(total);
+    if (total > 0) {
+        if (!cell_stage_.ensure()) {
+            if (!k.k.visit(0, total, [&](uint8_t* p, size_t n, size_t at) {
+                    return core::device_copy(p, cells_ + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;
+                }))
+                return {model::Status::Error, "mistral5: reading the cells back failed"};
+        } else {
+            struct Chunk {
+                uint8_t* host;
+                size_t len;
+                size_t off;
+            };
+            std::vector<Chunk> chunks;
+            k.k.visit(0, total, [&](uint8_t* p, size_t n, size_t at) {
+                size_t done = 0;
+                while (done < n) {
+                    const size_t piece = std::min(CellStage::kBufBytes, n - done);
+                    chunks.push_back({p + done, piece, at + done});
+                    done += piece;
+                }
+                return true;
+            });
+            const auto fail = [&]() -> model::Result {
+                (void) cudaStreamSynchronize(stream_);
+                (void) cudaGetLastError();
+                cell_stage_.release();
+                return {model::Status::Error, "mistral5: reading the cells back failed"};
+            };
+            if (cudaMemcpyAsync(cell_stage_.buf[0], cells_ + chunks[0].off, chunks[0].len, cudaMemcpyDeviceToHost, stream_) !=
+                    cudaSuccess ||
+                cudaEventRecord(cell_stage_.ev[0], stream_) != cudaSuccess)
+                return fail();
+            for (size_t i = 0; i < chunks.size(); ++i) {
+                const int cur = (int) (i & 1u);
+                if (i + 1 < chunks.size()) {
+                    const int nxt = cur ^ 1;
+                    if (cudaMemcpyAsync(cell_stage_.buf[nxt], cells_ + chunks[i + 1].off, chunks[i + 1].len,
+                                        cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
+                        cudaEventRecord(cell_stage_.ev[nxt], stream_) != cudaSuccess)
+                        return fail();
+                }
+                if (cudaEventSynchronize(cell_stage_.ev[cur]) != cudaSuccess) return fail();
+                std::memcpy(chunks[i].host, cell_stage_.buf[cur], chunks[i].len);
+            }
+        }
+    }
     kv.push_back(std::move(k));
     return {};
 }
 
 model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "mistral5: positions past the context"};
+    const size_t total = (size_t) positions * (size_t) cs_;
     if (kv.size() != 1 || kv[0].format != kCellFormat || kv[0].cells != positions || kv[0].head_dim != cs_ ||
-        kv[0].k.size() < (size_t) positions * (size_t) cs_)
+        kv[0].k.size() < total)
         return {model::Status::Error, "mistral5: a parked conversation has other cells"};
     if (model::Result r = ensured(std::max<int64_t>(positions, 1)); !r.ok()) return r;
+    const core::OnDevice on(m_.device());
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
-    if (!kv[0].k.visit(0, (size_t) positions * (size_t) cs_, [&](const uint8_t* p, size_t n, size_t at) {
-            return core::device_copy(cells_ + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess;
-        }))
+    if (total == 0) return {};
+    if (!cell_stage_.ensure()) {
+        if (!kv[0].k.visit(0, total, [&](const uint8_t* p, size_t n, size_t at) {
+                return core::device_copy(cells_ + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess;
+            }))
+            return {model::Status::Error, "mistral5: writing the cells back failed"};
+        return {};
+    }
+    struct Chunk {
+        const uint8_t* host;
+        size_t len;
+        size_t off;
+    };
+    std::vector<Chunk> chunks;
+    kv[0].k.visit(0, total, [&](const uint8_t* p, size_t n, size_t at) {
+        size_t done = 0;
+        while (done < n) {
+            const size_t piece = std::min(CellStage::kBufBytes, n - done);
+            chunks.push_back({p + done, piece, at + done});
+            done += piece;
+        }
+        return true;
+    });
+    const auto fail = [&]() -> model::Result {
+        (void) cudaStreamSynchronize(stream_);
+        (void) cudaGetLastError();
+        cell_stage_.release();
         return {model::Status::Error, "mistral5: writing the cells back failed"};
+    };
+    for (size_t i = 0; i < chunks.size(); ++i) {
+        const int cur = (int) (i & 1u);
+        if (i >= 2 && cudaEventSynchronize(cell_stage_.ev[cur]) != cudaSuccess) return fail();
+        std::memcpy(cell_stage_.buf[cur], chunks[i].host, chunks[i].len);
+        if (cudaMemcpyAsync(cells_ + chunks[i].off, cell_stage_.buf[cur], chunks[i].len, cudaMemcpyHostToDevice, stream_) !=
+                cudaSuccess ||
+            cudaEventRecord(cell_stage_.ev[cur], stream_) != cudaSuccess)
+            return fail();
+    }
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) return fail();
+    return {};
+}
+
+bool Session::copies_cells() const { return m_.slots() > 1; }
+
+bool Session::can_copy_cells_from(const model::ModelSession& from, int64_t positions) const {
+    const auto* f = dynamic_cast<const Session*>(&from);
+    return f != nullptr && &f->m_ == &m_ && f != this && copies_cells() && !f->stale_ && positions >= 0 &&
+           positions <= f->backed_ && positions <= m_.context() && f->cs_ == cs_ && f->cells_ != nullptr &&
+           cells_ != nullptr;
+}
+
+model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positions) {
+    const auto* f = dynamic_cast<const Session*>(&from);
+    if (f == nullptr || &f->m_ != &m_ || f == this)
+        return {model::Status::Error, "mistral5: cells copy only from another slot of this model"};
+    if (!copies_cells())
+        return {model::Status::NotImplemented, "mistral5: cells copy requires multiple slots"};
+    if (f->stale_ || positions < 0 || positions > f->backed_ || positions > m_.context())
+        return {model::Status::Error, "mistral5: source slot does not hold those positions"};
+    if (f->cs_ != cs_ || !f->cells_ || !cells_)
+        return {model::Status::Error, "mistral5: source slot has other cells"};
+    if (model::Result r = ensured(std::max<int64_t>(positions, 1)); !r.ok()) return r;
+    const size_t total = (size_t) positions * (size_t) cs_;
+    if (total == 0) return {};
+    const core::OnDevice on(m_.device());
+    if (cudaMemcpyAsync(cells_, f->cells_, total, cudaMemcpyDeviceToDevice, stream_) != cudaSuccess ||
+        cudaStreamSynchronize(stream_) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return {model::Status::Error, "mistral5: copying the cells failed"};
+    }
     return {};
 }
 

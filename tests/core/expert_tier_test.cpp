@@ -47,7 +47,7 @@ int draw(Lcg& r) {
     return (int) std::min(a, b);
 }
 
-// the rule on the host: per layer an LRU of kSlots experts seeded 0..kSlots-1 (0 the oldest), a miss counted per expert,
+// the rule on the host: per layer an LRU of kSlots experts seeded 0..kSlots-1 (0 the newest), a miss counted per expert,
 // the k-th use admitting it in place of the least recently used, the counts halving at every 128-token boundary
 struct Model {
     int k;
@@ -57,8 +57,8 @@ struct Model {
     int64_t hits = 0, misses = 0;
     explicit Model(int k_) : k(k_), res(kLayers), uses((size_t) kLayers * kExperts, 0) {
         for (auto& l : res)
-            for (int e = 0; e < kSlots; ++e) l.push_back({e, (uint64_t) e});
-        tick = (uint64_t) kLayers * kSlots;   // the seeding's own ticks: only their order matters
+            for (int e = 0; e < kSlots; ++e) l.push_back({e, (uint64_t) (kExperts - e)});
+        tick = kExperts;
     }
     void begin() {
         if (token / 128 != (token + 1) / 128)
@@ -83,6 +83,50 @@ struct Model {
         *victim = {e, now};
     }
 };
+
+std::vector<int> resident_ids(const core::ExpertTier& tier, int layers) {
+    std::vector<int> ids;
+    for (int l = 0; l < layers; ++l)
+        for (int e = 0; e < kExperts; ++e)
+            if (tier.locate(l, e).dev) ids.push_back(l * kExperts + e);
+    return ids;
+}
+
+// Touch one seed in the tail to force a move. The other layers keep their cold profile order.
+void scratch_round_trip(core::ExpertTier& tier, int layers, int32_t tail, uint64_t borrow, std::string& err) {
+    const int64_t full = tier.slots();
+    const auto before = resident_ids(tier, layers);
+    CHECK((int64_t) before.size() == full);
+    if ((int64_t) before.size() != full) return;
+    const uint8_t* src = tier.locate(0, tail).dev;
+    CHECK(src != nullptr);
+    tier.begin_token(1);
+    core::ExpertTier::Lookup lk;
+    CHECK(tier.lookup(0, &tail, 1, lk, err));
+    const auto stamps = [&] {
+        int32_t ids[kExperts];
+        for (int e = 0; e < kExperts; ++e) ids[e] = e;
+        std::vector<uint64_t> out((size_t) layers * kExperts);
+        for (int l = 0; l < layers; ++l) tier.stamps_of(l, ids, kExperts, out.data() + l * kExperts);
+        return out;
+    };
+    const auto prior = stamps();
+    CHECK(prior[tail] > prior[0] && prior[0] > prior[1]);
+    size_t free_b = 0, total_b = 0;
+    CHECK(core::gpu_mem_info(&free_b, &total_b) == cudaSuccess);
+    CHECK(tier.lend(free_b - tier.free_floor() + borrow, /*scratch=*/true));
+    CHECK(tier.lent_bytes() > 0 && tier.slots() > 0 && tier.slots() < full);
+    if (!tier.lent_bytes()) return;
+    CHECK(tier.locate(0, tail).dev && tier.locate(0, tail).dev != src);
+    for (int l = 1; l < layers; ++l) CHECK(tier.locate(l, 0).dev != nullptr);
+    CHECK(cudaMemset(tier.lent_data(), 0x5a, tier.lent_bytes()) == cudaSuccess);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    CHECK(tier.reclaim(err, /*restore=*/true));
+    const auto after = resident_ids(tier, layers);
+    CHECK(tier.slots() == full && (int64_t) after.size() == full);
+    CHECK(after == before);
+    CHECK(stamps() == prior);
+}
 
 }  // namespace
 
@@ -290,13 +334,15 @@ int main() {
             tier.settle();
         };
         if (ok) {
-            run(400);
             const int64_t full = tier.slots();
+            const uint64_t arena = (uint64_t) full * blob;
+            scratch_round_trip(tier, kLayers, held(0) - 1, arena / 2, err);
+            CHECK(bytes_right());
+            run(400);
             int before[kLayers];
             for (int l = 0; l < kLayers; ++l) before[l] = held(l);
             size_t free_b = 0, total_b = 0;
             core::gpu_mem_info(&free_b, &total_b);
-            const uint64_t arena = (uint64_t) full * blob;
             CHECK(tier.lend((uint64_t) free_b - tier.free_floor() + arena / 2));
             const int64_t kept = tier.slots();
             std::printf("expert_tier_test: bounded lend keeps %lld of %lld slots (by layer %d/%d, %d/%d, %d/%d)\n", (long long) kept,
@@ -330,6 +376,8 @@ int main() {
             for (int l = 0; l < kLayers; ++l) CHECK(held(l) == before[l]);
             // A scratch loan keeps the same prefix, even across a retry. Writing the entire
             // borrowed range must leave every retained expert intact.
+            const auto prior = resident_ids(tier, kLayers);
+            CHECK((int64_t) prior.size() == full);
             CHECK(core::gpu_mem_info(&free_b, &total_b) == cudaSuccess);
             const uint64_t need = (uint64_t) free_b - tier.free_floor() + arena / 2;
             // The first two layers can fill staging before scratch overwrites even a fully used loan.
@@ -359,6 +407,7 @@ int main() {
             CHECK(bytes_right());
             CHECK(tier.reclaim(err, true));
             CHECK(tier.lent_bytes() == 0 && tier.lent_data() == nullptr && tier.slots() == full);
+            CHECK(resident_ids(tier, kLayers) == prior);
             CHECK(bytes_right());
             run(200);
             CHECK(bytes_right());
@@ -390,17 +439,12 @@ int main() {
             CHECK(bytes_right());
             // and after lend_all (a sleep, a picture's encoder): every expert the arena held is back in it
             run(100);
-            std::vector<uint8_t> had((size_t) kLayers * kExperts);
-            for (int l = 0; l < kLayers; ++l)
-                for (int e = 0; e < kExperts; ++e) had[(size_t) l * kExperts + e] = tier.locate(l, e).dev != nullptr;
+            const auto had = resident_ids(tier, kLayers);
             tier.lend_all();
             CHECK(tier.slots() == 0);
             CHECK(tier.reclaim(err, /*restore=*/true));
             CHECK(tier.slots() == full);
-            bool same = true;
-            for (int l = 0; l < kLayers; ++l)
-                for (int e = 0; e < kExperts; ++e) same = same && had[(size_t) l * kExperts + e] == (tier.locate(l, e).dev != nullptr);
-            CHECK(same);
+            CHECK(resident_ids(tier, kLayers) == had);
             CHECK(bytes_right());
             run(200);   // and the restored tier keeps working
             CHECK(bytes_right());
@@ -660,6 +704,10 @@ int main() {
                         }
                     };
                     check_all_vram_bytes();
+                    if (core::vmm::supported()) {
+                        scratch_round_trip(tier2, kV8Layers, 15, actual_vram / 2, err);
+                        check_all_vram_bytes();
+                    }
                     // Verify byte-aware PCIe fetch prefers smaller cold scratch misses over bigger ones at equal nt:
                     // first evict/heat slots so cold misses do not earn permanent slots, then mix 2 big + 2 small misses.
                     for (int t = 0; t < 120; ++t) {
