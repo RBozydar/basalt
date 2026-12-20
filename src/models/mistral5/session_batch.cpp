@@ -56,7 +56,6 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
         const int64_t keys = s->keys_of(sg.pos0 + sg.rows - 1);
         segs_.push_back({s, sg.row0, sg.rows, sg.pos0, keys});
-        key.push_back((uint64_t) keys);
         any_head_ = any_head_ || v.head[i] > 0;
         bslots[i] = {v.head[i], v.head[i] > 0 && s->can_use_vhead(v.reqs[i], v.w.rows, v.reqs[i].logits != nullptr)};
     }
@@ -64,6 +63,22 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
               vhead_batch_eligible(m_.head_vproxy() != nullptr, m_.vhead_ws() != nullptr,
                                    bk::mx_vhead_supported((int) g_.n_embd, (int) g_.n_vocab, v.w.rows), bslots, v.n);
     key.push_back(any_head_ ? (b.vhead ? 2u : 1u) : 0u);
+    const size_t n_pass_at = key.size();
+    key.push_back(0u);
+    uint64_t n_passes = 0;
+    for (int s0 = 0; s0 < v.n;) {
+        int s1 = s0, pass_rows = 0;
+        int64_t pass_most = 1;
+        while (s1 < v.n && (s1 == s0 || pass_rows + segs_[(size_t) s1].rows <= b.w.pass)) {
+            pass_rows += segs_[(size_t) s1].rows;
+            pass_most = std::max(pass_most, segs_[(size_t) s1].keys);
+            ++s1;
+        }
+        key.push_back((uint64_t) pass_most);
+        ++n_passes;
+        s0 = s1;
+    }
+    key[n_pass_at] = n_passes;
     const int slot = (int) (b.stage_n++ % kStage);
     core::window_sync::host_sync(b.stage_ev[slot]);
     int32_t* io = b.io_h + (size_t) slot * 2 * b.w.R;
@@ -76,8 +91,8 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
     return check(err);
 }
 
-// The row tables of the segments (staging `slot`): every sparse attention layer's cache of each row, and with `mtp` the
-// MTP block's.
+// The row and segment tables of the segments (staging `slot`): every sparse attention layer's cache of each row and
+// segment, and with `mtp` the MTP block's.
 void Session::stage_row_kv(int slot, bool mtp) {
     BatchScratch& b = m_.batch();
     const int L = g_.sdsa_layers() + 1;
@@ -89,14 +104,38 @@ void Session::stage_row_kv(int slot, bool mtp) {
                 for (int l = 0; l + 1 < L; ++l) h[(size_t) l * kBatchCap + r] = sg.s->caches_[(size_t) l].kv;
         }
     const size_t first = mtp ? (size_t) (L - 1) * kBatchCap : 0, n = mtp ? kBatchCap : (size_t) (L - 1) * kBatchCap;
-    cudaMemcpyAsync(b.row_kv + first, h + first, n * sizeof(void*), cudaMemcpyHostToDevice, stream_);
-    if (mtp) return;
-    GdpSeg* gs = b.gseg_h + (size_t) slot * basalt::kernels::kWindowSegsMax;
-    for (size_t i = 0; i < segs_.size(); ++i) {
-        const Session& t = *segs_[i].s;
-        gs[i] = GdpSeg{t.gconv_, t.rec_in_, t.rec_conv_, t.rec_ab_, t.gs_, t.gs_win_, segs_[i].row0, segs_[i].rows};
+    if (n > 0) cudaMemcpyAsync(b.row_kv + first, h + first, n * sizeof(void*), cudaMemcpyHostToDevice, stream_);
+    const int nseg = (int) segs_.size();
+    SdsaSeg* ss = b.sseg_h + (size_t) slot * L * bk::kWindowSegsMax;
+    if (mtp) {
+        const size_t off = (size_t) (L - 1) * bk::kWindowSegsMax;
+        for (int i = 0; i < nseg; ++i) {
+            const SdsaCache& sc = segs_[(size_t) i].s->mtp_cache_;
+            ss[off + (size_t) i] = SdsaSeg{sc.kv, sc.idx, segs_[(size_t) i].row0, segs_[(size_t) i].rows};
+        }
+        if (nseg > 0) cudaMemcpyAsync(b.sseg + off, ss + off, (size_t) nseg * sizeof(SdsaSeg), cudaMemcpyHostToDevice, stream_);
+        return;
     }
-    cudaMemcpyAsync(b.gseg, gs, segs_.size() * sizeof(GdpSeg), cudaMemcpyHostToDevice, stream_);
+    if (L > 1) {
+        for (int l = 0; l + 1 < L; ++l) {
+            SdsaSeg* dst = ss + (size_t) l * bk::kWindowSegsMax;
+            for (int i = 0; i < nseg; ++i) {
+                const SdsaCache& sc = segs_[(size_t) i].s->caches_[(size_t) l];
+                dst[i] = SdsaSeg{sc.kv, sc.idx, segs_[(size_t) i].row0, segs_[(size_t) i].rows};
+            }
+        }
+        cudaMemcpyAsync(b.sseg, ss, (size_t) (L - 1) * bk::kWindowSegsMax * sizeof(SdsaSeg), cudaMemcpyHostToDevice, stream_);
+    }
+    GdpSeg* gs = b.gseg_h + (size_t) slot * bk::kWindowSegsMax;
+    for (int i = 0; i < nseg; ++i) {
+        const Session& t = *segs_[(size_t) i].s;
+        gs[i] = GdpSeg{t.gconv_, t.rec_in_, t.rec_conv_, t.rec_ab_, t.gs_, t.gs_win_, segs_[(size_t) i].row0, segs_[(size_t) i].rows};
+    }
+    if (nseg > 0) cudaMemcpyAsync(b.gseg, gs, (size_t) nseg * sizeof(GdpSeg), cudaMemcpyHostToDevice, stream_);
+}
+
+core::CapturedGraph::Priority Session::batch_graph_priority() const {
+    return m_.experts()->peer() ? core::CapturedGraph::Priority::Launch : core::CapturedGraph::Priority::Captured;
 }
 
 // On the leader: every row through the blocks (launches only), each segment's state its own session's.

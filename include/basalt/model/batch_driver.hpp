@@ -157,7 +157,7 @@ public:
                 drop();
                 return {Status::Error, who + ": " + err};
             }
-            if (!fresh.end(st, err)) {
+            if (!fresh.end(st, err, batch_graph_priority())) {
                 // the graph's own device memory is what the card is short of: this window ran direct above and the
                 // composition keeps running without a graph; any other failure fails the window
                 if (fresh.status() != cudaErrorMemoryAllocation) return {Status::Error, who + ": " + err};
@@ -324,6 +324,8 @@ protected:
     /// forward (it reads results between launches), so the driver runs it directly every window and the model keeps its
     /// own graphs of the stretches between.
     virtual bool batch_captured() const { return true; }
+    /// Priority mode for captured batch graphs (Captured keeps each node's captured stream priority).
+    virtual core::CapturedGraph::Priority batch_graph_priority() const { return core::CapturedGraph::Priority::Launch; }
     /// False when batch_forward's launches depend only on the total row count (segment boundaries read from device memory).
     virtual bool batch_key_per_seg() const { return true; }
     /// False when batch_forward's launches do not bake any session pointers (every session address read from device memory).

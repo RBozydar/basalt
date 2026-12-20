@@ -481,11 +481,10 @@ void TierExperts::merge_peer(int l, int rows, const int32_t* ids, float* out, cu
     moe_merge(ids, rows, p.k, p.d_tab + p.tab_n() + (size_t) l * p.n_expert, p.out_dev, out, p.width, p.bell_dev, p.seq, stream);
 }
 
-void TierExperts::merge(int l, int rows, float* out, cudaStream_t stream, const void* warm,
-                        size_t warm_bytes) {
+void TierExperts::merge(int l, int rows, float* out, cudaStream_t stream, const WarmRegion* warm, int n_warm) {
     Impl& p = *impl_;
-    moe_merge(choices(l), rows, p.k, tab(l), p.out_dev, out, p.width, p.bell_dev, p.seq, stream, warm, warm_bytes,
-              p.direct_on && l < p.pd->layers() ? p.pd->link(l) : PeerLink{});
+    moe_merge_warm(choices(l), rows, p.k, tab(l), p.out_dev, out, p.width, p.bell_dev, p.seq, stream, warm, n_warm,
+                   p.direct_on && l < p.pd->layers() ? p.pd->link(l) : PeerLink{});
     if ((l + 1) % p.layers_per_event && l + 1 < p.learn_layers) return;
     cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
     cudaStreamIsCapturing(stream, &cs);   // a captured window records the event as its own node

@@ -184,16 +184,19 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
         mx8(w, s.idx_q, w.xln, rows, w.iq);
     }
     const float head_scale = 1.0f / (std::sqrt((float) g_.idx_dim) * std::sqrt((float) g_.idx_heads));
-    const auto keys_of_rows = [&](const SdsaCache& sc, int r0, int n) {
-        kv_store(w.proj + (size_t) r0 * ld + qd, w.proj + (size_t) r0 * ld + qd + g_.head_dim, ld, pos + r0, n, sc, stream_);
-        idx_prepare_e4m3(w.iq + (size_t) r0 * g_.idx_heads * g_.idx_dim, w.kw + (size_t) r0 * kwr, kwr, s.k_norm, s.k_norm_b,
-                         g_.idx_eps, pos + r0, n, H, head_scale, sc,
-                         reinterpret_cast<uint8_t*>(w.qf) + (size_t) r0 * g_.idx_heads * g_.idx_dim,
-                         w.qw + (size_t) r0 * g_.idx_heads, stream_);
-    };
-    if (segs_.empty() || state == -1) keys_of_rows(c, 0, rows);
-    else
-        for (const Seg& sg : segs_) keys_of_rows(seg_cache(sg, state), sg.row0, sg.rows);
+    if (segs_.empty() || state == -1) {
+        kv_store(w.proj + qd, w.proj + qd + g_.head_dim, ld, pos, rows, c, stream_);
+        idx_prepare_e4m3(w.iq, w.kw, kwr, s.k_norm, s.k_norm_b, g_.idx_eps, pos, rows, H, head_scale, c,
+                         reinterpret_cast<uint8_t*>(w.qf), w.qw, stream_);
+    } else {
+        const int layer_idx = state == kMtpState ? g_.sdsa_layers() : state;
+        const SdsaSeg* d_segs = m_.batch().sseg + (size_t) layer_idx * bk::kWindowSegsMax;
+        const int nseg = (int) segs_.size();
+        const SdsaCache& c0 = seg_cache(segs_[0], state);
+        kv_store_segs(w.proj + qd, w.proj + qd + g_.head_dim, ld, pos, rows, c0.fmt, c0.cs, d_segs, nseg, 0, stream_);
+        idx_prepare_e4m3_segs(w.iq, w.kw, kwr, s.k_norm, s.k_norm_b, g_.idx_eps, pos, rows, H, head_scale, c0.cs,
+                              d_segs, nseg, 0, reinterpret_cast<uint8_t*>(w.qf), w.qw, stream_);
+    }
 }
 
 // The sparse attention of the rows' inputs `x` (positions `pos`, keys below `keys`) into `out`. In a batch window each
@@ -236,20 +239,34 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
     if (segs_.empty() || state == -1) {
         attend(c, 0, rows, keys);
     } else {
-        // each segment's indexer picks into its rows of w.sel, then one attention over every row, each on its own
-        // session's cache (the batch's row table): a row's chunks and merge are what its own window's are
-        int64_t most = 1;
-        for (const Seg& sg : segs_) {
-            const SdsaCache& sc = seg_cache(sg, state);
-            idx_scores_e4m3(q8 + (size_t) sg.row0 * H * g_.idx_dim, w.qw + (size_t) sg.row0 * H, pos + sg.row0, sg.rows, H,
-                            g_.top_k, sc, sg.keys, w.scores, sg.keys, stream_);
-            idx_topk(w.scores, sg.keys, pos + sg.row0, sg.rows, g_.top_k, sg.keys, w.sel + (size_t) sg.row0 * g_.top_k,
-                     w.top_scr, stream_);
-            most = std::max(most, sg.keys);
-        }
+        // Grouped passes over the staged segment descriptors: one scores + top-k launch when all segments fit in
+        // w.pass rows, then one attention launch over every row using the batch row table.
+        const int layer_idx = state == kMtpState ? g_.sdsa_layers() : state;
+        const SdsaSeg* d_segs = m_.batch().sseg + (size_t) layer_idx * bk::kWindowSegsMax;
+        const int nseg = (int) segs_.size();
         const SdsaCache& c0 = seg_cache(segs_[0], state);
+        int64_t most = 1;
+        for (int s0 = 0; s0 < nseg;) {
+            int s1 = s0, pass_rows = 0, max_seg_rows = 0;
+            int64_t pass_most = 1;
+            while (s1 < nseg && (s1 == s0 || pass_rows + segs_[(size_t) s1].rows <= w.pass)) {
+                const Seg& sg = segs_[(size_t) s1];
+                pass_rows += sg.rows;
+                max_seg_rows = std::max(max_seg_rows, sg.rows);
+                pass_most = std::max(pass_most, sg.keys);
+                ++s1;
+            }
+            const int score_row0 = segs_[(size_t) s0].row0;
+            const int pass_nseg = s1 - s0;
+            idx_scores_e4m3_segs(q8, w.qw, pos, H, g_.top_k, c0.cs, d_segs + s0, pass_nseg, max_seg_rows, 0, pass_most,
+                                 w.scores, pass_most, stream_, score_row0);
+            idx_topk_segs(w.scores, pass_most, pos, pass_rows, g_.top_k, pass_most, w.sel, w.top_scr, d_segs + s0,
+                          pass_nseg, stream_, score_row0);
+            most = std::max(most, pass_most);
+            s0 = s1;
+        }
         sdsa_attend_q8_1(w.proj, ld, pos, w.sel, rows, g_.n_head, g_.top_k, scale, c0, most, w.attn_scr, w.xq, stream_,
-                         m_.batch().row_kv + (size_t) (state == kMtpState ? g_.sdsa_layers() : state) * kBatchCap);
+                         m_.batch().row_kv + (size_t) layer_idx * kBatchCap);
     }
     mx8(w, s.out, use_q8 ? nullptr : w.att, rows, out);
 }
@@ -276,12 +293,12 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
     }
 }
 
-// `warm`: the next block's first matrix, pulled into L2 while the merge waits on the host.
-void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm) {
+// `warm`: up to kWarmMaxRegions upcoming dense weight regions pulled into L2 while the merge waits on the host.
+void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out,
+                         const WarmRegion* warm, int n_warm) {
     const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
     if (!prompt_rows(rows) && ring && m_.experts()->off_card())
-        m_.experts()->merge(mw.layer, rows, w.ex_rows, stream_, warm ? warm->w : nullptr,
-                            warm ? (size_t) warm->rows * (size_t) (warm->K / 128) * 132 : 0);
+        m_.experts()->merge(mw.layer, rows, w.ex_rows, stream_, warm, n_warm);
     else if (!prompt_rows(rows) && m_.experts()->off_card() && m_.experts()->peer())
         m_.experts()->merge_peer(mw.layer, rows, w.ids, w.ex_rows, stream_);
     latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
@@ -375,13 +392,42 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         // and project the routed rows on their own stream while the mixer writes its update.
         const bool overlap = fork && b.moe.layer >= 0 && b.b.kind == Kind::Sdsa && !m_.experts()->peer();
         const auto finish = [&] {
-            Mx8 warm;
+            WarmRegion warm[kWarmMaxRegions];
+            int n_warm = 0;
+            const auto add_mx = [&](const Mx8& m, int div = 1) {
+                if (n_warm < kWarmMaxRegions && m.w && m.rows > 0 && m.K > 0) {
+                    const size_t bytes = (size_t) (m.rows / div) * (size_t) (m.K / 128) * 132;
+                    if (bytes >= 128) warm[n_warm++] = {m.w, bytes};
+                }
+            };
             if (bi + 1 < blocks.size()) {
                 const BlockWeights& next = blocks[bi + 1];
-                warm = next.b.kind == Kind::Gdp ? next.gdp.in : next.b.kind == Kind::Mlp ? next.up : next.sdsa.qkv;
-                if (overlap) warm.rows /= 4;   // leave bandwidth for the shared MLP
+                if (overlap) {
+                    // Leave bandwidth for the shared MLP running concurrently on stream_.
+                    add_mx(next.b.kind == Kind::Gdp ? next.gdp.in : next.b.kind == Kind::Mlp ? next.up : next.sdsa.qkv, 4);
+                } else if (next.b.kind == Kind::Gdp) {
+                    add_mx(next.gdp.in);
+                    add_mx(next.gdp.out);
+                    if (next.moe.layer >= 0) add_mx(next.moe.sh_up);
+                } else if (next.b.kind == Kind::Sdsa) {
+                    add_mx(next.sdsa.qkv);
+                    add_mx(next.sdsa.out);
+                    if (next.moe.layer >= 0) add_mx(next.moe.sh_up);
+                } else {
+                    add_mx(next.up);
+                    add_mx(next.down);
+                }
+            } else if (head > 0) {
+                const int hcols = !segs_.empty() ? rows : head;
+                const int div = overlap ? 4 : 1;
+                if (use_vhead && m_.head_vproxy() && m_.vhead_ws() &&
+                    bk::mx_vhead_supported(E, (int) m_.head().rows, hcols)) {
+                    const size_t pb = bk::mx_vproxy_bytes(E, m_.head().rows) / (size_t) div;
+                    if (pb >= 128) warm[n_warm++] = {m_.head_vproxy(), pb};
+                }
+                if (!overlap || n_warm == 0) add_mx(m_.head(), div);
             }
-            moe_finish(w, b.moe, rows, true, w.routed, &warm);
+            moe_finish(w, b.moe, rows, true, w.routed, warm, n_warm);
         };
         StreamRead attn{b.attn.read, b.attn_norm, w.xa, xq};
         if (!fork && b.b.kind == Kind::Gdp) {
@@ -403,10 +449,13 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 cudaEventRecord(fork_ev_, stream_);
                 cudaStreamWaitEvent(side_, fork_ev_, 0);
                 std::swap(stream_, side_);
-                {
+                try {
                     const bk::PdlScope pdl(true, true);
                     decode_own(w, b.moe, rows, ids);
                     if (overlap) finish();
+                } catch (...) {
+                    std::swap(stream_, side_);
+                    throw;
                 }
                 std::swap(stream_, side_);
                 cudaEventRecord(join_ev_, side_);

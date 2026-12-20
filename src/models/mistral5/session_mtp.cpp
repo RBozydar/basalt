@@ -98,7 +98,8 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
 
 model::Result Session::draft_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n,
                                    int count) {
-    if (count <= 1 || !m_.mtp() || m_.batch_rows() < count) return model::ModelSession::draft_batch(peers, anchors, pos, n, count);
+    if (count <= 1 || !m_.mtp() || m_.batch_rows() < count || count > bk::kWindowSegsMax)
+        return model::ModelSession::draft_batch(peers, anchors, pos, n, count);
     BatchScratch& b = m_.batch();
     std::vector<Session*> on;
     std::vector<int> at;   // the peers' indices
@@ -128,6 +129,7 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
     ++b.dr.generation;
     b.dr.rows = rows;
     b.dr.completion.reset();
+    segs_.clear();
     int64_t most_keys = 1;
     for (size_t r = 0; r < on.size(); ++r) {
         const int i = at[r];

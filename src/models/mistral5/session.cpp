@@ -250,10 +250,11 @@ void lay_batch_drafts(BatchScratch& b, const Geometry& g, int rows, A&& a) {
     b.dr.lp_scr = f((int64_t) bk::row_logprobs_scratch_floats(rows, g.n_vocab));
 }
 
-// The batch's row tables: each sparse attention layer's (and the MTP block's) cache of every row.
+// The batch's row and segment tables: each sparse attention layer's (and the MTP block's) cache of every row/segment.
 template <class A>
 void lay_row_kv(BatchScratch& b, const Geometry& g, A&& a) {
     b.row_kv = (const uint8_t**) a((size_t) (g.sdsa_layers() + 1) * kBatchCap * sizeof(void*));
+    b.sseg = (SdsaSeg*) a((size_t) (g.sdsa_layers() + 1) * bk::kWindowSegsMax * sizeof(SdsaSeg));
     b.gseg = (GdpSeg*) a((size_t) bk::kWindowSegsMax * sizeof(GdpSeg));
     b.draw_ids = (uint64_t*) a((size_t) 2 * kBatchCap * sizeof(uint64_t));
     b.picks = (int32_t*) a((size_t) kBatchCap * sizeof(int32_t));
@@ -316,6 +317,7 @@ BatchScratch::~BatchScratch() {
     if (io_h) cudaFreeHost(io_h);
     if (dr.io_h) cudaFreeHost(dr.io_h);
     if (row_kv_h) cudaFreeHost(row_kv_h);
+    if (sseg_h) cudaFreeHost(sseg_h);
     if (gseg_h) cudaFreeHost(gseg_h);
     if (picks_h) cudaFreeHost(picks_h);
 }
@@ -358,6 +360,12 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, i
         cudaSuccess) {
         b.row_kv_h = nullptr;
         err = "cannot pin the batch's row tables";
+        return false;
+    }
+    if (cudaHostAlloc((void**) &b.sseg_h, (size_t) kStage * (g.sdsa_layers() + 1) * bk::kWindowSegsMax * sizeof(SdsaSeg),
+                      cudaHostAllocDefault) != cudaSuccess) {
+        b.sseg_h = nullptr;
+        err = "cannot pin the batch's sparse attention segment tables";
         return false;
     }
     if (cudaHostAlloc((void**) &b.picks_h, (size_t) kBatchCap * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
