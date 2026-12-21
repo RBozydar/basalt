@@ -10,7 +10,6 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/router.hpp"
-#include "basalt/kernels/row_norm.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
@@ -109,7 +108,8 @@ void Session::mx8(Work& w, const Mx8& m, const float* x, int rows, float* y) {
         return;
     }
     if (x) bk::native_quantize_q8_1(x, w.xq, (int) m.K, rows, stream_);
-    if (m.planar) bk::native_mxfp8_planar_mmvq(m.w, w.xq, y, (int) m.K, (int) m.rows, rows, stream_);
+    if (m.mxfp4) bk::native_mxfp4_mmvq(m.w, w.xq, y, (int) m.K, (int) m.rows, rows, stream_);
+    else if (m.planar) bk::native_mxfp8_planar_mmvq(m.w, w.xq, y, (int) m.K, (int) m.rows, rows, stream_);
     else bk::native_mxfp8_mmvq(m.w, w.xq, y, (int) m.K, (int) m.rows, rows, stream_);
 }
 
@@ -186,8 +186,8 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
     bf16(s.idx_kw.w, kwr, E, x, rows, w.kw, kwr);
     if (!keys_only) {
         if (prompt_rows(rows)) {
-            bk::layernorm_rows(x, s.q_norm, s.q_norm_b, rows, E, g_.idx_eps, w.xln, stream_);
-            mx8(w, s.idx_q, w.xln, rows, w.iq);
+            layernorm_mxfp8(x, s.q_norm, s.q_norm_b, rows, E, g_.idx_eps, prompt_->act_planes(), stream_);
+            mx8(w, s.idx_q, nullptr, rows, w.iq);
         } else {
             layernorm_q8_1(x, s.q_norm, s.q_norm_b, rows, E, g_.idx_eps, w.xq, stream_);
             mx8(w, s.idx_q, nullptr, rows, w.iq);
@@ -318,17 +318,23 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
 // card from the tier's table (and those off it through the doorbell, `ring`), their weighted sum's norm and the projection
 // back. moe_start up to the experts' launch (the CPU's begin at once), moe_finish from their merge: the block reads its
 // experts' input before its mixer, so the mixer and the shared expert run while the CPU works.
-void Session::moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out) {
-    moe_start(w, mw, x, rows, ring);
+void Session::moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out, bool xr_hilo) {
+    moe_start(w, mw, x, rows, ring, xr_hilo);
     moe_finish(w, mw, rows, ring, out);
 }
 
-void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring) {
+void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool xr_hilo) {
     const int E = g_.n_embd, k = g_.n_used;
     bk::RouterArgs ra;
     ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
     if (prompt_rows(rows)) {   // a prompt chunk: the products on the tensor cores, every expert on the card or staged
-        prompt_->route(x, rows, mw.router.w, mw.bias, ra, mw.lat_down.w, w.rlog, w.ids, w.rw, w.lat, stream_);
+        if (xr_hilo) {
+            const auto* hi = reinterpret_cast<const uint16_t*>(x);
+            prompt_->route_hilo(hi, hi + (size_t) rows * E, rows, mw.router.w, mw.bias, ra, mw.lat_down.w, w.rlog, w.ids,
+                                w.rw, w.lat, stream_);
+        } else {
+            prompt_->route(x, rows, mw.router.w, mw.bias, ra, mw.lat_down.w, w.rlog, w.ids, w.rw, w.lat, stream_);
+        }
         prompt_->experts(mw.layer, w.lat, w.ids, rows, w.ex_rows, stream_);
     } else {
         const int32_t* ids = moe_route(w, mw, x, rows, ring);
@@ -348,10 +354,10 @@ void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, flo
     bf16(mw.lat_up.w, E, LT, w.latn, rows, out, E);
 }
 
-// A window's routed experts: the router, the latent projection and what leaves the card (the doorbell), then the card's own
-// experts from the tier's table. Those off the card are rung through the doorbell (merged by moe_finish); without `ring` (the
-// drafter's: a draft only has to be likely, and the window verifies it) those in RAM add nothing and a second card's still come
-// (its doorbell visit costs no CPU pool).
+// A window's routed experts: the latent projection, the router and what leaves the card (the doorbell), then the card's
+// own experts from the tier's table. Those off the card are rung through the doorbell (merged by moe_finish); without
+// `ring` (the drafter's: a draft only has to be likely, and the window verifies it) those in RAM add nothing and a second
+// card's still come (its doorbell visit costs no CPU pool).
 const int32_t* Session::moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring) {
     const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
     bk::RouterArgs ra;
@@ -359,8 +365,10 @@ const int32_t* Session::moe_route(Work& w, const MoeWeights& mw, const float* x,
     TierExperts& ex = *m_.experts();
     const bool off = ex.off_card() && ring;
     int32_t* ids = off ? ex.choices(mw.layer) : w.ids;
-    bk::router_bf16(x, mw.router.w, mw.bias, rows, ra, w.rlog, ids, w.rw, stream_);
+    // Run lat_down before router_bf16 so the two BF16 GEMVs reading x overlap under PDL without a 1-CTA
+    // router_select stall between them, while router_select still directly follows its producer router_logits_bf16.
     bf16(mw.lat_down.w, LT, E, x, rows, w.lat, LT);
+    bk::router_bf16(x, mw.router.w, mw.bias, rows, ra, w.rlog, ids, w.rw, stream_);
     if (ring) ex.peer_send(mw.layer, rows, w.lat, ids, stream_);   // the second card starts before the card's own experts
     if (off) ex.ring(mw.layer, rows, w.lat, stream_);
     else if (ex.off_card()) {   // the cards' alone: a second card's pairs through the doorbell, the RAM tier's left out
@@ -391,11 +399,14 @@ void Session::window_mlp(Work& w, const Mx8& up, const Mx8& down, int rows, bool
     if (!prompt_rows(rows) && (up.K % 128) == 0 && (up.rows % 32) == 0 && g_.clamp > 0.0f) {
         if (!xq) bk::native_quantize_q8_1(w.xf, w.xq, (int) up.K, rows, stream_);
         // w.ffh is disjoint from w.xq and sized for FP32 rows (3.55x larger than Q8_1 blocks).
-        if (up.planar)
+        if (up.mxfp4)
+            bk::native_mxfp4_mmvq_relu2_q8_1(up.w, w.xq, w.ffh, (int) up.K, (int) up.rows, rows, g_.clamp, stream_);
+        else if (up.planar)
             bk::native_mxfp8_planar_mmvq_relu2_q8_1(up.w, w.xq, w.ffh, (int) up.K, (int) up.rows, rows, g_.clamp, stream_);
         else
             bk::native_mxfp8_mmvq_relu2_q8_1(up.w, w.xq, w.ffh, (int) up.K, (int) up.rows, rows, g_.clamp, stream_);
-        if (down.planar) bk::native_mxfp8_planar_mmvq(down.w, w.ffh, w.upd, (int) down.K, (int) down.rows, rows, stream_);
+        if (down.mxfp4) bk::native_mxfp4_mmvq(down.w, w.ffh, w.upd, (int) down.K, (int) down.rows, rows, stream_);
+        else if (down.planar) bk::native_mxfp8_planar_mmvq(down.w, w.ffh, w.upd, (int) down.K, (int) down.rows, rows, stream_);
         else bk::native_mxfp8_mmvq(down.w, w.ffh, w.upd, (int) down.K, (int) down.rows, rows, stream_);
         return;
     }
@@ -450,7 +461,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             int n_warm = 0;
             const auto add_mx = [&](const Mx8& m, int div = 1) {
                 if (n_warm < kWarmMaxRegions && m.w && m.rows > 0 && m.K > 0) {
-                    const size_t bytes = (size_t) (m.rows / div) * (size_t) (m.K / 128) * 132;
+                    const size_t bytes = (size_t) (m.rows / div) * (size_t) (m.K / 128) * (m.mxfp4 ? 68u : 132u);
                     if (bytes >= 128) warm[n_warm++] = {m.w, bytes};
                 }
             };
@@ -492,13 +503,12 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             attn.out_mx = attn.out_bf16 + (size_t) rows * E;
         }
         if (b.moe.layer >= 0) {
-            step({b.moe.read, b.moe.norm, w.xr, nullptr}, attn, 2);
             if (fork) {   // the card's own experts beside the mixer
-                // The router, the latent projection and what leaves the card go first, on this stream: the mixer's first
+                step({b.moe.read, b.moe.norm, w.xr, nullptr}, attn, 2);
+                // The latent projection, the router and what leaves the card go first, on this stream: the mixer's first
                 // product fills every SM for a while, and a kernel forked behind it waits for that. The route ends with
-                // the doorbell when experts are off the card, otherwise with the latent projection, a
-                // kernel that calls pdl_wait before it reads or writes anything; the product's own pdl_wait therefore
-                // still covers everything before it
+                // the doorbell when experts are off the card, otherwise with router_select, a kernel that calls pdl_wait
+                // before it reads or writes anything; the product's own pdl_wait therefore still covers everything before it.
                 const int32_t* ids = moe_route(w, b.moe, w.xr, rows, true);
                 cudaEventRecord(fork_ev_, stream_);
                 cudaStreamWaitEvent(side_, fork_ev_, 0);
@@ -514,7 +524,10 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 std::swap(stream_, side_);
                 cudaEventRecord(join_ev_, side_);
             } else {
-                moe(w, b.moe, w.xr, rows, true, w.routed);   // release the expert rows for the mixer
+                uint16_t* xr_hi = reinterpret_cast<uint16_t*>(w.xr);
+                uint16_t* xr_lo = xr_hi + (size_t) rows * E;
+                step({b.moe.read, b.moe.norm, nullptr, nullptr, nullptr, xr_hi, xr_lo}, attn, 2);
+                moe(w, b.moe, w.xr, rows, true, w.routed, true);   // release the expert rows for the mixer
             }
         } else {
             step(attn, {}, 1);

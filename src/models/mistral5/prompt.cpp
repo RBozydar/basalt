@@ -178,7 +178,7 @@ size_t PromptPath::dense_lt_bytes(int rows) const {
     if (rows < 512) return 0;
     size_t need = 0;
     auto consider = [&](const Mx8& m, bool relu = false) {
-        if (m.w && m.rows >= 512 && m.K >= 128 && m.rows % 128 == 0 && m.K % 128 == 0) {
+        if (m.w && !m.mxfp4 && m.rows >= 512 && m.K >= 128 && m.rows % 128 == 0 && m.K % 128 == 0) {
             size_t b = mx::dense_lt_scratch_bytes(m.rows, m.K, rows, m.planar);
             if (relu && m.planar) b += (size_t) std::min<int64_t>(rows, 1024) * (size_t) m.rows * sizeof(float);
             need = std::max(need, b);
@@ -255,7 +255,8 @@ cudaError_t PromptPath::alloc_all() {
         route_act_ = act_ = out_act_ = (uint16_t*) a(input_bytes(g, R, true));
     }
     bounds1_ = (int32_t*) a(8);
-    blk1_ = (int32_t*) a(8);
+    blk1_ = (int32_t*) a(16);
+    blk1_w4_ = blk1_ ? blk1_ + 2 : nullptr;
     eb_.sort_scr = a(bk::moe_sort_scratch((int) P, g.n_expert));
     eb_.bounds = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
     eb_.tok = (int32_t*) a((size_t) P * 4), eb_.dst = (int32_t*) a((size_t) P * 4), eb_.exp = (int32_t*) a((size_t) P * 4);
@@ -763,6 +764,7 @@ void PromptPath::plan_rows(int rows, cudaStream_t st) {
     const int32_t b[2] = {0, rows};
     cudaMemcpyAsync(bounds1_, b, 8, cudaMemcpyHostToDevice, st);   // pageable: copied before the call returns
     mx::plan_blocks(bounds1_, 1, blk1_, st);
+    mx::plan_blocks_w4(bounds1_, 1, blk1_w4_, st);
     plan_rows_ = rows;
 }
 
@@ -775,11 +777,12 @@ mx::Product PromptPath::one(const Mx8& m, const void* act, int rows) const {
     p.act = act;
     p.act_rows = rows;
     p.bounds = bounds1_;
-    p.blk_off = blk1_;
-    p.blocks = mx::max_blocks(rows, 1);
+    p.blk_off = m.mxfp4 ? blk1_w4_ : blk1_;
+    p.blocks = m.mxfp4 ? mx::max_blocks_w4(rows, 1) : mx::max_blocks(rows, 1);
+    p.w_mxfp4 = m.mxfp4;
     p.w_planar = m.planar;
-    p.lt_scratch = lt_scratch_;
-    p.lt_scratch_bytes = lt_scratch_bytes_;
+    p.lt_scratch = m.mxfp4 ? nullptr : lt_scratch_;
+    p.lt_scratch_bytes = m.mxfp4 ? 0 : lt_scratch_bytes_;
     return p;
 }
 
@@ -852,6 +855,21 @@ void PromptPath::route(const float* x, int rows, const uint16_t* router, const f
     gemm_xb(router, g.n_expert, E, route_act_, rows, rlog, g.n_expert, false, st);
     bf16_lo(x, route_act_, n, st);
     gemm_xb(router, g.n_expert, E, route_act_, rows, rlog, g.n_expert, true, st);
+    bk::router_select(rlog, bias, rows, ra, ids, rw, st);
+}
+
+void PromptPath::route_hilo(const uint16_t* hi, const uint16_t* lo, int rows, const uint16_t* router, const float* bias,
+                            const bk::RouterArgs& ra, const uint16_t* lat_down, float* rlog, int32_t* ids, float* rw,
+                            float* lat, cudaStream_t st) {
+    const Geometry& g = m_.geo();
+    const int64_t E = g.n_embd;
+    if (first_pending_) {
+        issue(0, rows);
+        first_pending_ = false;
+    }
+    gemm_xb(lat_down, g.n_latent, E, hi, rows, lat, g.n_latent, false, st);
+    gemm_xb(router, g.n_expert, E, hi, rows, rlog, g.n_expert, false, st);
+    gemm_xb(router, g.n_expert, E, lo, rows, rlog, g.n_expert, true, st);
     bk::router_select(rlog, bias, rows, ra, ids, rw, st);
 }
 

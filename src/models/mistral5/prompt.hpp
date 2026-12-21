@@ -108,6 +108,8 @@ public:
     void gdp_input(const GdpWeights& g, const uint16_t* xa, int rows, float* proj, float* ab, int64_t ld, cudaStream_t st);
     /// A preceding kernel can write the next product's MXFP8 activation planes directly.
     void* input_planes() { return out_act_; }
+    /// MXFP8 activation planes for non-upd products (mx8 reads this when x is null and y != upd).
+    void* act_planes() { return act_; }
     /// y [rows][down.rows] = relu2(x . up^T) . down^T (the squared ReLU with the model's soft clamp): H goes from the up
     /// product's epilogue to MXFP8 planes, never to FP32 rows.
     void mlp(const Mx8& up, const Mx8& down, int rows, float* y, cudaStream_t st);
@@ -118,6 +120,10 @@ public:
     /// products, near-FP32), then its choice (ids, rw) as kernels::router_select makes it.
     void route(const float* x, int rows, const uint16_t* router, const float* bias, const basalt::kernels::RouterArgs& ra,
                const uint16_t* lat_down, float* rlog, int32_t* ids, float* rw, float* lat, cudaStream_t st);
+    /// Same as route(), reading pre-split BF16 hi and lo rows directly instead of converting FP32 x.
+    void route_hilo(const uint16_t* hi, const uint16_t* lo, int rows, const uint16_t* router, const float* bias,
+                    const basalt::kernels::RouterArgs& ra, const uint16_t* lat_down, float* rlog, int32_t* ids, float* rw,
+                    float* lat, cudaStream_t st);
     /// Round the latent rows `lat` [rows][n_latent] to MXFP8 input planes and run MoE layer `l` for choices `ids` [rows][k] into
     /// `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging is free for the layer two after it.
     void experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
@@ -152,7 +158,7 @@ private:
     int rows_ = 0;                      // the open buffers' rows
     int fit_ = kMaxChunk;               // the widest buffers the card had room for in this read
     // the buffers of the products
-    int32_t *bounds1_ = nullptr, *blk1_ = nullptr;   // {0, rows} and its GEMM blocks, for plan_rows_ rows
+    int32_t *bounds1_ = nullptr, *blk1_ = nullptr, *blk1_w4_ = nullptr;   // {0, rows} and its GEMM blocks (128-row / 96-row)
     int plan_rows_ = 0;
     // Conversion scratch before the routed output, before the mixer update and beside the scan output.
     uint16_t *route_act_ = nullptr, *act_ = nullptr, *out_act_ = nullptr;

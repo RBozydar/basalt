@@ -206,10 +206,75 @@ inline void test_residual(void (*expect)(bool, const char*)) {
                        "stream_step: both GDP formats match separate conversions of the normed row");
             }
         }
+        // Direct [bf16_hi | bf16_lo] router emission matches f32_to_bf16_bulk + bf16_lo byte-for-byte.
+        for (int nr : {1, 2}) {
+            for (int rows : {17, RB}) {
+                const size_t cells = (size_t) rows * WB, bytes = mx::act_bytes(rows, WB);
+                basalt::kernels::f32_to_bf16_bulk(oa, bf, cells, nullptr);
+                const auto ref_hi = host(bf, cells);
+                bf16_lo(oa, bf, (int64_t) cells, nullptr);
+                const auto ref_lo = host(bf, cells);
+                StreamRead hl[2] = {rb[0], rb[1]};
+                hl[0].out = nullptr;
+                hl[0].out_q = nullptr;
+                hl[0].out_mx = nullptr;
+                hl[0].out_bf16 = reinterpret_cast<uint16_t*>(ob);
+                hl[0].out_bf16_lo = hl[0].out_bf16 + cells;
+                uint8_t* planes = nullptr;
+                if (nr == 2) {
+                    hl[1].out = nullptr;
+                    hl[1].out_q = nullptr;
+                    hl[1].out_bf16 = reinterpret_cast<uint16_t*>(ob2);
+                    planes = reinterpret_cast<uint8_t*>(hl[1].out_bf16 + cells);
+                    hl[1].out_mx = planes;
+                    mx::quantize_tokens(oa2, rows, WB, WB, qa, nullptr);
+                    basalt::kernels::f32_to_bf16_bulk(oa2, bf, cells, nullptr);
+                }
+                cudaMemcpy(sc, sb.data(), cells * kStreams * sizeof(float), cudaMemcpyHostToDevice);
+                stream_step(sc, dub, du2, d_wl, d_rl, mf, hl, nr, eps, rows, WB, nullptr);
+                expect(host(hl[0].out_bf16, cells) == ref_hi && host(hl[0].out_bf16_lo, cells) == ref_lo &&
+                           (nr == 1 || (host(bf, cells) == host(hl[1].out_bf16, cells) && host(qa, bytes) == host(planes, bytes))),
+                       "stream_step: direct bf16 hi+lo matches f32_to_bf16_bulk + bf16_lo bitwise");
+            }
+        }
         cudaFree(bf);
         for (void* p : {(void*) sa, (void*) sc, (void*) dub, (void*) du2, (void*) dnb, (void*) dnb2, (void*) oa, (void*) oa2, (void*) ob,
                         (void*) ob2, (void*) qa, (void*) qb2})
             cudaFree(p);
+    }
+
+    // layernorm_mxfp8 matches layernorm_rows + quantize_tokens byte-for-byte across widths and row counts.
+    {
+        namespace mx = basalt::prefill::mxfp8;
+        for (const int LW : {128, 3072, 4096}) {
+            constexpr int kMaxR = 256;
+            auto lx = rnd((size_t) kMaxR * LW, -3.f, 3.f, 611 + (unsigned) LW);
+            auto lw = rnd((size_t) LW, 0.5f, 1.5f, 612 + (unsigned) LW);
+            auto lb = rnd((size_t) LW, -0.5f, 0.5f, 613 + (unsigned) LW);
+            float *d_lx = dev(lx), *d_lw = dev(lw), *d_lb = dev(lb), *d_ln = zeros<float>((size_t) kMaxR * LW);
+            const size_t mb_max = mx::act_bytes(kMaxR, LW);
+            uint8_t *d_got = zeros<uint8_t>(mb_max), *d_ref = zeros<uint8_t>(mb_max);
+            std::vector<uint8_t> h256;
+            for (const int rows : {256, 17, 1}) {
+                const size_t mb = mx::act_bytes(rows, LW);
+                cudaMemset(d_got, 0xA5, mb);
+                cudaMemset(d_ref, 0x5A, mb);
+                basalt::kernels::layernorm_rows(d_lx, d_lw, d_lb, rows, LW, 1e-6f, d_ln, nullptr);
+                mx::quantize_tokens(d_ln, rows, LW, LW, d_ref, nullptr);
+                layernorm_mxfp8(d_lx, d_lw, d_lb, rows, LW, 1e-6f, d_got, nullptr);
+                const auto got = host(d_got, mb), ref = host(d_ref, mb);
+                expect(got == ref, "layernorm_mxfp8 matches layernorm_rows + quantize_tokens bitwise");
+                if (rows == 256) h256 = got;
+                else if (rows == 1) {
+                    const size_t row_codes = (size_t) LW, row_scales = (size_t) (LW >> 5);
+                    const size_t off_got = (size_t) LW, off_256 = (size_t) 256 * LW;
+                    expect(std::equal(got.begin(), got.begin() + row_codes, h256.begin()) &&
+                               std::equal(got.begin() + off_got, got.begin() + off_got + row_scales, h256.begin() + off_256),
+                           "layernorm_mxfp8 row 0 alone matches rows=256 bitwise");
+                }
+            }
+            for (void* p : {(void*) d_lx, (void*) d_lw, (void*) d_lb, (void*) d_ln, (void*) d_got, (void*) d_ref}) cudaFree(p);
+        }
     }
 
     // Draft residuals use two or three inputs. Preserve the additions and the norm of the materialised sum.

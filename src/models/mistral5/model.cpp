@@ -63,8 +63,10 @@ constexpr float kLayerSlotWeights[29] = {1.412f, 1.412f, 1.412f, 1.265f, 1.353f,
                                          0.941f, 0.735f, 0.794f, 0.794f, 0.824f, 0.824f, 0.971f, 1.059f, 2.15f};
 constexpr int kTypeF32 = 0;
 constexpr int kTypeBF16 = 30;
+constexpr int kTypeMxfp4 = 39;
 constexpr int kTypeMxfp8 = 46;
 
+uint64_t mx4_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 32) * 17; }
 uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
 
 }  // namespace
@@ -259,8 +261,11 @@ float* Mistral5Model::small(const std::string& name, uint64_t floats, core::Load
 bool Mistral5Model::mx8(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mx8& m,
                         std::string& err) {
     const TensorRef* t = pack_.find(name);
-    if (!t || t->type != kTypeMxfp8 || K % 128 || rows % 16 || t->bytes != mx8_bytes(rows, K)) {
-        err = name + (t ? " is not MXFP8 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
+    const bool mx4 = t && t->type == kTypeMxfp4 && name != "output";
+    if (!t || (!mx4 && t->type != kTypeMxfp8) || K % 128 || rows % 16 ||
+        t->bytes != (mx4 ? mx4_bytes(rows, K) : mx8_bytes(rows, K))) {
+        const char* expected = name == "output" ? "MXFP8" : "MXFP8 or MXFP4";
+        err = name + (t ? std::string(" is not ") + expected + " [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
         return false;
     }
     void* p = dense_buf(t->bytes);
@@ -275,7 +280,7 @@ bool Mistral5Model::mx8(const std::string& name, int64_t rows, int64_t K, core::
     it.dev = p;
     it.device = device_;
     reads.add(it);
-    m = {static_cast<const uint8_t*>(p), rows, K};
+    m = {static_cast<const uint8_t*>(p), rows, K, false, mx4};
     return true;
 }
 
@@ -642,7 +647,7 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     {
         std::vector<Mx8*> planar_mats;
         auto add_mx = [&](Mx8& m) {
-            if (m.w && m.rows > 0 && m.K > 0) planar_mats.push_back(&m);
+            if (!m.mxfp4 && m.w && m.rows > 0 && m.K > 0) planar_mats.push_back(&m);
         };
         for (BlockWeights& bw : blocks_) {
             if (bw.b.kind == Kind::Mlp) {

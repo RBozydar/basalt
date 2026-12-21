@@ -40,8 +40,9 @@ struct StreamRead {
     const float* norm = nullptr;
     float* out = nullptr;
     void* out_q = nullptr;
-    void* out_mx = nullptr;   ///< prompt read into MXFP8 planes in place of out and out_q
-    uint16_t* out_bf16 = nullptr;   ///< with out_mx on the last read, also round the same float to BF16 for GDP
+    void* out_mx = nullptr;          ///< prompt read into MXFP8 planes in place of out and out_q
+    uint16_t* out_bf16 = nullptr;    ///< round the normed float directly to BF16 (with out_mx for GDP, or out_bf16_lo for router)
+    uint16_t* out_bf16_lo = nullptr; ///< with out_bf16, residual bf16(y - hi) for near-FP32 BF16 GEMM
 };
 /// A sublayer's write, then up to two reads: with `write`, streams[r][s] = streams[r][s] (1 - max_forget
 /// sigmoid(-retain[s])) + 2 sigmoid(write[s]) (update[r] + update2[r]) (update2 may be null); then reads[0..n_reads)
@@ -60,6 +61,10 @@ void relu2_q8_1(const float* x, float* y, void* yq, int64_t n, float cap, void* 
 /// basalt::kernels::layernorm_rows followed by basalt::kernels::native_quantize_q8_1); width a multiple of 32, at most 8192.
 void layernorm_q8_1(const float* x, const float* w, const float* b, int rows, int width, float eps, void* out_q8,
                     void* stream);
+/// layernorm_rows of x [rows][width] (w, b, eps) directly to MXFP8 activation planes in out_mx (bit-identical to
+/// basalt::kernels::layernorm_rows followed by basalt::prefill::mxfp8::quantize_tokens); width a multiple of 32, at most 8192.
+void layernorm_mxfp8(const float* x, const float* w, const float* b, int rows, int width, float eps, void* out_mx,
+                     void* stream);
 /// out[r] = rms(sum_j w[r][j] e[r * k + j]) * norm (j in slot order): the routed experts' latent sum through its norm.
 void latent_combine(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps, float* out,
                     void* stream);

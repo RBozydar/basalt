@@ -31,11 +31,12 @@ static_assert(kMaxDrafts + 1 <= kRows, "draft verification must fit the solo win
 constexpr int64_t kDraftCtxRows = 512, kDraftCtxPromptRows = 384, kDraftCtxMin = 4;
 
 /// An MXFP8 matrix (type 46) [rows][K] on the card: block_mxfp8 (132 B / 128 values), or planar (E4M3 codes [rows][K]
-/// followed by UE8M0 scales [rows][K / 32], identical byte count).
+/// followed by UE8M0 scales [rows][K / 32], identical byte count). Non-head matrices can instead hold block_mxfp4.
 struct Mx8 {
     const uint8_t* w = nullptr;
     int64_t rows = 0, K = 0;
     bool planar = false;
+    bool mxfp4 = false;
 };
 /// A BF16 matrix [rows][K] on the card.
 struct Bf16 {

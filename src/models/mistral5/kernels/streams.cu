@@ -198,8 +198,13 @@ __global__ void __launch_bounds__(kSplit * kThreads) step_rows_kernel(const Step
                     prefill::mxfp8::put_block(y, rd.out_mx, col, gridDim.x, W);
                 } else if (rd.out_bf16) {
                     // Each projection rounds the normed value directly, before it leaves the register.
-                    rd.out_bf16[col] = bk::bf16_from_f32(y);
-                    prefill::mxfp8::put_block(y, rd.out_mx, col, gridDim.x, W);
+                    const uint16_t hi_u = bk::bf16_from_f32(y);
+                    rd.out_bf16[col] = hi_u;
+                    if (rd.out_bf16_lo) {
+                        const float hi = __uint_as_float((uint32_t) hi_u << 16);
+                        rd.out_bf16_lo[col] = bk::bf16_from_f32(y - hi);
+                    }
+                    if (rd.out_mx) prefill::mxfp8::put_block(y, rd.out_mx, col, gridDim.x, W);
                 } else if (rd.out_mx) {
                     prefill::mxfp8::put_block(y, rd.out_mx, col, gridDim.x, W);
                 } else {
@@ -243,7 +248,93 @@ __global__ void relu2_q8_1_kernel(const float* x, float* __restrict__ y, Q81* __
     q8_1_put(r, yq, i);
 }
 
+// LayerNorm (identical reduction order to row_norm.cu) fused with MXFP8 activation plane quantization.
+// Each 8-lane sub-warp holds 8 float4s = 32 consecutive columns (one MXFP8 block).
+__global__ void __launch_bounds__(256) layernorm_mxfp8_kernel(const float* __restrict__ x, const float* __restrict__ w,
+                                                              const float* __restrict__ b, int n, float eps,
+                                                              uint8_t* __restrict__ codes, uint8_t* __restrict__ scales) {
+    constexpr int kLnThreads = 256, kLnMaxVec = 8;
+    bk::pdl_wait();
+    __shared__ float red[kLnThreads / 32];
+    const int r = (int) blockIdx.x, tid = (int) threadIdx.x, n4 = n >> 2;
+    const float4* xr = reinterpret_cast<const float4*>(x + (size_t) r * n);
+    float4 v[kLnMaxVec];
+    float s = 0.f;
+#pragma unroll
+    for (int c = 0; c < kLnMaxVec; ++c) {
+        const int i = tid + c * kLnThreads;
+        if (i < n4) {
+            v[c] = xr[i];
+            s += (v[c].x + v[c].y) + (v[c].z + v[c].w);
+        }
+    }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    if ((tid & 31) == 0) red[tid >> 5] = s;
+    __syncthreads();
+    float tot = 0.f;
+#pragma unroll
+    for (int i = 0; i < kLnThreads / 32; ++i) tot += red[i];
+    __syncthreads();
+    const float mean = tot / (float) n;
+    float q = 0.f;
+#pragma unroll
+    for (int c = 0; c < kLnMaxVec; ++c) {
+        if (tid + c * kLnThreads < n4) {
+            v[c].x -= mean, v[c].y -= mean, v[c].z -= mean, v[c].w -= mean;
+            q = fmaf(v[c].x, v[c].x, q);
+            q = fmaf(v[c].y, v[c].y, q);
+            q = fmaf(v[c].z, v[c].z, q);
+            q = fmaf(v[c].w, v[c].w, q);
+        }
+    }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) q += __shfl_xor_sync(0xffffffffu, q, o);
+    if ((tid & 31) == 0) red[tid >> 5] = q;
+    __syncthreads();
+    float qtot = 0.f;
+#pragma unroll
+    for (int i = 0; i < kLnThreads / 32; ++i) qtot += red[i];
+    const float inv = rsqrtf(qtot / (float) n + eps);
+    const unsigned m8 = 0xFFu << (tid & 24);
+    uint8_t* cr = codes + (size_t) r * n;
+    uint8_t* sr = scales + (size_t) r * (size_t) (n >> 5);
+#pragma unroll
+    for (int c = 0; c < kLnMaxVec; ++c) {
+        const int i = tid + c * kLnThreads;
+        if (i < n4) {
+            const float4 y =
+                make_float4(fmaf(v[c].x * inv, w[4 * i], b[4 * i]), fmaf(v[c].y * inv, w[4 * i + 1], b[4 * i + 1]),
+                            fmaf(v[c].z * inv, w[4 * i + 2], b[4 * i + 2]), fmaf(v[c].w * inv, w[4 * i + 3], b[4 * i + 3]));
+            float amax = fmaxf(fmaxf(fabsf(y.x), fabsf(y.y)), fmaxf(fabsf(y.z), fabsf(y.w)));
+#pragma unroll
+            for (int m = 4; m >= 1; m >>= 1) amax = fmaxf(amax, __shfl_xor_sync(m8, amax, m));
+            float scale;
+            const uint8_t sb = prefill::mxfp8::block_scale(amax, scale);
+            const uint16_t p0 =
+                (uint16_t) __nv_cvt_float2_to_fp8x2(make_float2(y.x * scale, y.y * scale), __NV_SATFINITE, __NV_E4M3);
+            const uint16_t p1 =
+                (uint16_t) __nv_cvt_float2_to_fp8x2(make_float2(y.z * scale, y.w * scale), __NV_SATFINITE, __NV_E4M3);
+            *reinterpret_cast<uint32_t*>(cr + (size_t) 4 * i) = (uint32_t) p0 | ((uint32_t) p1 << 16);
+            if ((tid & 7) == 0) sr[i >> 3] = sb;
+        }
+    }
+}
+
 }  // namespace
+
+void layernorm_mxfp8(const float* x, const float* w, const float* b, int rows, int width, float eps, void* out_mx,
+                     void* stream) {
+    if (width <= 0 || (width & 31) != 0 || width > 4 * 8 * 256)
+        throw std::runtime_error("mistral5 layernorm_mxfp8: unsupported width");
+    if (rows <= 0) return;
+    auto* codes = static_cast<uint8_t*>(out_mx);
+    uint8_t* scales = codes + prefill::mxfp8::scale_off(rows, width);
+    bk::launch_pdl(layernorm_mxfp8_kernel, dim3((unsigned) rows), dim3(256), 0, (cudaStream_t) stream, x, w, b, width, eps,
+                   codes, scales);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("mistral5 layernorm_mxfp8: ") + cudaGetErrorString(e));
+}
 
 void relu2_q8_1(const float* x, float* y, void* yq, int64_t n, float cap, void* stream) {
     if (n <= 0) return;

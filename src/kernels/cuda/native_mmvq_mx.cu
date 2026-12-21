@@ -1,4 +1,4 @@
-// src/kernels/cuda/native_mmvq_mx.cu - native_mmvq for MXFP8 (type 46) and BF16 (type 30) rows on tensor cores, against
+// src/kernels/cuda/native_mmvq_mx.cu - native_mmvq for MXFP4 (39), MXFP8 (46) and BF16 (30) rows on tensor cores, against
 // the Q8_1 activations of every other native_mmvq type (see include/basalt/kernels/native_mmvq.hpp).
 //
 // The arithmetic of nvfp4_grouped_mma.cuh's MXFP8 experts (mx_tile_mma): a block of 8 or 16 weight rows, its 8 logical
@@ -10,6 +10,7 @@
 // variants replay the exact same tree, so every output is bitwise identical across warp counts, row block sizes, load
 // widths, and column counts.
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/mxfp4_scale.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
 #include "mx_mma.cuh"
@@ -29,6 +30,7 @@ constexpr int kRowsPerBlock = 16;
 
 template <int TY>
 __host__ __device__ constexpr int64_t row_bytes(int n_in) {
+    if constexpr (TY == 39) return (int64_t) n_in / 32 * 17;
     return TY == 46 ? (int64_t) n_in / 128 * kMxBlock : (int64_t) n_in * 2;
 }
 
@@ -175,6 +177,8 @@ __device__ __forceinline__ uint32_t ld_mx_u32(const void* p) {
         return __ldg(reinterpret_cast<const uint32_t*>(p));
     }
 }
+
+#include "native_mmvq_mxfp4.cuh"
 #endif
 
 struct Q81Block {
@@ -239,7 +243,10 @@ __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base
     float acc[CT][kChains][kQ] = {};
     constexpr float kZero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     const int n_iters = (nb + WPB - 1) / WPB;
-    if constexpr (TY == 46 && PLANAR && CT == 1) {
+    if constexpr (TY == 39) {
+        static_assert(RPB == 16 && COHERENT_X);
+        mx4_tiles<CT, WPB>(wra, wrb, xg, x0, x1, wp, t, nb, col0, ncols, acc);
+    } else if constexpr (TY == 46 && PLANAR && CT == 1) {
         // Direct per-lane coalesced 4-byte read-only loads with 1-step register double-buffering (zero .cs eviction,
         // zero warp shuffles, zero 132-byte stride math).
         constexpr int kWStep = WPB * 32;
@@ -509,15 +516,15 @@ __global__ void __launch_bounds__(32 * WPB, (WPB == 16 && CT == 1) ? 2 : 1) mx_m
     if constexpr (Width) n_in = Width;
     const int64_t x_col_words = (int64_t) (n_in / 32) * 9;
     const uint8_t* sc_base = PLANAR ? W + (int64_t) n_out * (int64_t) n_in : nullptr;
-    mx_mmvq_stage<TY, CT, WPB, BF16_U4, RPB, false, (TY == 46), false, PLANAR>(
+    mx_mmvq_stage<TY, CT, WPB, BF16_U4, RPB, false, (TY == 46 || TY == 39), false, PLANAR>(
         W, X, Y, n_in, ncols, x_col_words, (int64_t) n_out, (int) blockIdx.x * RPB, (int) blockIdx.y * 8 * CT,
         (int) threadIdx.x, s_part, nullptr, sc_base);
 }
 
-/// MXFP8 MMVQ fused with squared clamped ReLU -> Q8_1: 1 CTA owns 32 contiguous output rows (1 exact Q8_1 block)
+/// MX MMVQ fused with squared clamped ReLU -> Q8_1: 1 CTA owns 32 contiguous output rows (1 exact Q8_1 block)
 /// computed as two 16-row mx_mmvq_stage passes into SMEM, then 1 warp per column quantizes directly to YQ.
 /// Bitwise identical to native_mxfp8_mmvq followed by relu2_q8_1.
-template <int CT, int Width = 0, bool PLANAR = false>
+template <int CT, int Width = 0, bool PLANAR = false, int TY = 46>
 __global__ void __launch_bounds__(512, CT == 1 ? 2 : 1) mx_mmvq_relu2_q8_1_kernel(
     const uint8_t* __restrict__ W, const uint32_t* X, Q81Block* __restrict__ YQ, int n_in, int n_out, int ncols,
     float cap) {
@@ -533,12 +540,16 @@ __global__ void __launch_bounds__(512, CT == 1 ? 2 : 1) mx_mmvq_relu2_q8_1_kerne
     if constexpr (Width) n_in = Width;
     const int64_t x_col_words = (int64_t) (n_in / 32) * 9;
     const uint8_t* sc_base = PLANAR ? W + (int64_t) n_out * (int64_t) n_in : nullptr;
-    mx_mmvq_stage<46, CT, WPB, false, RPB, false, true, true, PLANAR>(
+    mx_mmvq_stage<TY, CT, WPB, false, RPB, false, true, true, PLANAR>(
         W, X, &s_h[0][0], n_in, ncols, x_col_words, 33, row0, col0, tid, s_part, nullptr, sc_base);
     __syncthreads();
     pdl_launch_dependents();
-    mx_mmvq_stage<46, CT, WPB, false, RPB, false, true, true, PLANAR>(
-        W, X, &s_h[0][0] + 16, n_in, ncols, x_col_words, 33, row0 + 16, col0, tid, s_part, nullptr, sc_base);
+    if (TY == 39 && row0 + 16 == n_out) {
+        if (tid < 8 * CT * 16) s_h[tid / 16][16 + tid % 16] = 0.0f;
+    } else {
+        mx_mmvq_stage<TY, CT, WPB, false, RPB, false, true, true, PLANAR>(
+            W, X, &s_h[0][0] + 16, n_in, ncols, x_col_words, 33, row0 + 16, col0, tid, s_part, nullptr, sc_base);
+    }
     __syncthreads();
 #pragma unroll
     for (int cw = wp; cw < 8 * CT; cw += WPB) {
@@ -547,7 +558,7 @@ __global__ void __launch_bounds__(512, CT == 1 ? 2 : 1) mx_mmvq_relu2_q8_1_kerne
             const float u = s_h[cw][lane];
             const float v = fmaxf(cap * tanhf(u / cap), 0.0f);
             const float r = __fmul_rn(v, v);
-            q8_1_put_block(r, YQ + (int64_t) c * (n_out / 32) + blockIdx.x, lane);
+            q8_1_put_block(r, YQ + (int64_t) c * (TY == 39 ? (n_out + 31) / 32 : n_out / 32) + blockIdx.x, lane);
         }
     }
 }
@@ -816,7 +827,42 @@ void launch_relu2_q8_1(const void* weights, const void* x_q8_1, void* y_q8_1, in
         throw std::runtime_error(std::string("native MXFP8 MMVQ relu2_q8_1 launch: ") + cudaGetErrorString(e));
 }
 
+template <bool Fused>
+void launch_mx4(const void* weights, const void* input, void* out, int n_in, int n_out, int ncols, float cap, void* stream) {
+    if (n_in <= 0 || n_in % 128 || n_out <= 0 || n_out % 16 || ncols <= 0 || (Fused && !(cap > 0.0f)))
+        throw std::invalid_argument("native MXFP4 MMVQ requires positive K % 128 == 0, rows % 16 == 0, columns and cap");
+    if (!weights || !input || !out || input == out || ((uintptr_t(weights) | uintptr_t(input) | uintptr_t(out)) & 3))
+        throw std::invalid_argument("native MXFP4 MMVQ: null, overlapping, or misaligned pointer");
+    const auto* w = static_cast<const uint8_t*>(weights);
+    const auto* x = static_cast<const uint32_t*>(input);
+    const auto s = static_cast<cudaStream_t>(stream);
+    auto run = [&]<int CT>() {
+        const dim3 grid(Fused ? (n_out + 31) / 32 : n_out / 16, (ncols - 1) / (8 * CT) + 1);
+        if constexpr (Fused) {
+            launch_pdl(mx_mmvq_relu2_q8_1_kernel<CT, 0, false, 39>, grid, dim3(512), 0, s, w, x,
+                       static_cast<Q81Block*>(out), n_in, n_out, ncols, cap);
+        } else {
+            launch_pdl(mx_mmvq_kernel<39, CT, 16, false>, grid, dim3(512), 0, s, w, x,
+                       static_cast<float*>(out), n_in, n_out, ncols);
+        }
+    };
+    if (ncols <= 8) run.template operator()<1>();
+    else if (ncols <= 16) run.template operator()<2>();
+    else run.template operator()<4>();
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) throw std::runtime_error(std::string("native MXFP4 MMVQ launch: ") + cudaGetErrorString(e));
+}
+
 }  // namespace
+
+void native_mxfp4_mmvq(const void* weights, const void* x, float* y, int n_in, int n_out, int ncols, void* stream) {
+    launch_mx4<false>(weights, x, y, n_in, n_out, ncols, 0.0f, stream);
+}
+
+void native_mxfp4_mmvq_relu2_q8_1(const void* weights, const void* x, void* yq, int n_in, int n_out, int ncols,
+                                 float cap, void* stream) {
+    launch_mx4<true>(weights, x, yq, n_in, n_out, ncols, cap, stream);
+}
 
 void native_mxfp8_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
     launch<46>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
