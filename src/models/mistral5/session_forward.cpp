@@ -195,17 +195,16 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
     }
     const float head_scale = 1.0f / (std::sqrt((float) g_.idx_dim) * std::sqrt((float) g_.idx_heads));
     if (segs_.empty() || state == -1) {
-        kv_store(w.proj + qd, w.proj + qd + g_.head_dim, ld, pos, rows, c, stream_);
-        idx_prepare_e4m3(w.iq, w.kw, kwr, s.k_norm, s.k_norm_b, g_.idx_eps, pos, rows, H, head_scale, c,
-                         reinterpret_cast<uint8_t*>(w.qf), w.qw, stream_);
+        sdsa_store_prepare_e4m3(w.proj + qd, w.proj + qd + g_.head_dim, ld, w.iq, w.kw, kwr, s.k_norm, s.k_norm_b,
+                                g_.idx_eps, pos, rows, H, head_scale, c, reinterpret_cast<uint8_t*>(w.qf), w.qw, stream_);
     } else {
         const int layer_idx = state == kMtpState ? g_.sdsa_layers() : state;
         const SdsaSeg* d_segs = m_.batch().sseg + (size_t) layer_idx * bk::kWindowSegsMax;
         const int nseg = (int) segs_.size();
         const SdsaCache& c0 = seg_cache(segs_[0], state);
-        kv_store_segs(w.proj + qd, w.proj + qd + g_.head_dim, ld, pos, rows, c0.fmt, c0.cs, d_segs, nseg, 0, stream_);
-        idx_prepare_e4m3_segs(w.iq, w.kw, kwr, s.k_norm, s.k_norm_b, g_.idx_eps, pos, rows, H, head_scale, c0.cs,
-                              d_segs, nseg, 0, reinterpret_cast<uint8_t*>(w.qf), w.qw, stream_);
+        sdsa_store_prepare_e4m3_segs(w.proj + qd, w.proj + qd + g_.head_dim, ld, w.iq, w.kw, kwr, s.k_norm, s.k_norm_b,
+                                     g_.idx_eps, pos, rows, H, head_scale, c0.fmt, c0.cs, d_segs, nseg, 0, 0,
+                                     reinterpret_cast<uint8_t*>(w.qf), w.qw, stream_);
     }
 }
 

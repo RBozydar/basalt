@@ -316,6 +316,15 @@ void idx_prepare_e4m3(const float* q, const float* kw, int64_t ld_kw, const floa
 void idx_prepare_e4m3_segs(const float* q, const float* kw, int64_t ld_kw, const float* k_norm, const float* k_bias,
                            float eps, const int32_t* pos, int rows, int heads, float head_scale, int64_t cs,
                            const SdsaSeg* segs, int nseg, int64_t idx_off, uint8_t* q8, float* qw, void* stream);
+/// Fused kv_store + idx_prepare_e4m3 in one launch (bit-exact with calling both).
+void sdsa_store_prepare_e4m3(const float* k, const float* v, int64_t ld, const float* q, const float* kw, int64_t ld_kw,
+                             const float* k_norm, const float* k_bias, float eps, const int32_t* pos, int rows, int heads,
+                             float head_scale, const SdsaCache& c, uint8_t* q8, float* qw, void* stream);
+/// Fused kv_store_segs + idx_prepare_e4m3_segs over a batch window's segments.
+void sdsa_store_prepare_e4m3_segs(const float* k, const float* v, int64_t ld, const float* q, const float* kw,
+                                  int64_t ld_kw, const float* k_norm, const float* k_bias, float eps, const int32_t* pos,
+                                  int rows, int heads, float head_scale, KvFmt fmt, int64_t cs, const SdsaSeg* segs,
+                                  int nseg, int64_t kv_off, int64_t idx_off, uint8_t* q8, float* qw, void* stream);
 /// Each row's scores over keys 0..pos[r]: sum_h qw[r][h] relu(qf[r][h] . key) * key scale, into scores [rows][ld].
 /// Only rows whose pos[r] + 1 exceeds top_k are scored. `max_keys` bounds pos[r] + 1 (the grid).
 void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k, const SdsaCache& c,

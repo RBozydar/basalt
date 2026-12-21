@@ -1,5 +1,5 @@
 // src/models/mistral5/kernels/sdsa_attend.cuh - pipelined BF16 MMA attention stages (chunked decode and whole-row
-// prompt) and parallel (head, row) merge stage (fp32 and bit-exact fused Q8_1) for Mistral 5 sparse MQA.
+// prompt), parallel (head, row) merge, and warp-local cache and indexer preparation for Mistral 5 sparse MQA.
 #pragma once
 
 #include "basalt/kernels/fwht256.cuh"
@@ -9,6 +9,7 @@
 #include "kernels/cuda/fp4_cvt.cuh"
 
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -107,6 +108,134 @@ __device__ __forceinline__ void store_nvfp4(const float* src, uint8_t* dst, int 
         if (!(lane & 1)) dst[16 * j + lane / 2] = (uint8_t) (lo | (hi << 4));
         if (!(lane & 15)) dst[128 + 2 * j + lane / 16] = (uint8_t) sc;
     }
+}
+
+__device__ __forceinline__ float warp_max(float v) {
+#pragma unroll
+    for (int o = 16; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    return v;
+}
+__device__ __forceinline__ float warp_sum(float v) {
+#pragma unroll
+    for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+
+__device__ __forceinline__ float pow2_scale(float amax) {
+    const float s = amax / 448.0f;
+    if (s == 0.0f) return 0.0f;
+    const uint32_t b = __float_as_uint(s);
+    return __uint_as_float((b + 0x7FFFFFu) & 0x7F800000u);
+}
+
+__device__ __forceinline__ uint8_t to_e4m3(float x) {
+    return (uint8_t) __nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3);
+}
+__device__ __forceinline__ float from_e4m3(uint8_t c) {
+    __nv_fp8_e4m3 v;
+    v.__x = c;
+    return (float) v;
+}
+
+__device__ float fp8_group(const float (&x)[4], uint8_t* codes, int lane) {
+    float a = 0.f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) a = fmaxf(a, fabsf(x[i]));
+    const float s = pow2_scale(warp_max(a));
+    const float inv = s == 0.0f ? 0.0f : 1.0f / s;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) codes[lane + 32 * i] = to_e4m3(x[i] * inv);
+    return s;
+}
+
+__device__ float int8_group(const float (&x)[4], uint8_t* codes, int lane) {
+    float a = 0.f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) a = fmaxf(a, fabsf(x[i]));
+    const float s = warp_max(a) / 127.0f;
+    const float inv = s == 0.0f ? 0.0f : 1.0f / s;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) codes[lane + 32 * i] = (uint8_t) (int8_t) fmaxf(-127.0f, fminf(127.0f, rintf(x[i] * inv)));
+    return s;
+}
+
+// NVFP4 uses one warp per vector. Other formats use two warps per vector, one per group of 128.
+__device__ void kv_store_stage(const float* __restrict__ k, const float* __restrict__ v, int64_t ld,
+                               const int32_t* __restrict__ pos, uint8_t* __restrict__ cache, int64_t cs, int fmt,
+                               int r, int tid) {
+    const int g = tid >> 5, lane = tid & 31;
+    const KvFmt f = (KvFmt) fmt;
+    uint8_t* row = cache + (size_t) pos[r] * cs;
+    if (f == KvFmt::Nvfp4) {
+        if (g < 2) store_nvfp4((g ? v : k) + (size_t) r * ld, row + g * 144, lane);
+        return;
+    }
+    const float* src = (g < 2 ? k : v) + (size_t) r * ld + (g & 1) * 128;
+    float x[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) x[i] = src[lane + 32 * i];
+    if (f == KvFmt::Bf16) {
+        uint16_t* b = reinterpret_cast<uint16_t*>(row) + g * 128;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t u = __float_as_uint(x[i]);
+            b[lane + 32 * i] = (uint16_t) ((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+        }
+        return;
+    }
+    const float s = f == KvFmt::Fp8 ? fp8_group(x, row + g * 128, lane) : int8_group(x, row + g * 128, lane);
+    if (lane == 0) reinterpret_cast<float*>(row + 2 * kSdsaHeadDim)[g] = s;
+}
+
+// Block per row: warp 0 the key's layernorm and codes, warps 1.. a head's q codes and weight each.
+template <bool OUT_E4M3>
+__device__ void idx_prepare_stage(const float* __restrict__ q, const float* __restrict__ kw, int64_t ld_kw,
+                                  const float* __restrict__ kn, const float* __restrict__ kb, float eps,
+                                  const int32_t* __restrict__ pos, int heads, float head_scale,
+                                  uint8_t* __restrict__ idx, int64_t cs, void* __restrict__ q_out, float* __restrict__ qw,
+                                  int r, int tid) {
+    const int w = tid >> 5, lane = tid & 31;
+    if (w == 0) {
+        const float* x = kw + (size_t) r * ld_kw;
+        float v[4], s = 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            v[i] = x[lane + 32 * i];
+            s += v[i];
+        }
+        const float mean = warp_sum(s) / (float) kIdxDim;
+        float var = 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) var += (v[i] - mean) * (v[i] - mean);
+        const float inv = 1.0f / sqrtf(warp_sum(var) / (float) kIdxDim + eps);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = (v[i] - mean) * inv * kn[lane + 32 * i] + kb[lane + 32 * i];
+        uint8_t* row = idx + (size_t) pos[r] * cs;
+        const float sc = fp8_group(v, row, lane);
+        if (lane == 0) *reinterpret_cast<float*>(row + kIdxDim) = sc;
+        return;
+    }
+    const int h = w - 1;
+    if (h >= heads) return;
+    const float* x = q + ((size_t) r * heads + h) * kIdxDim;
+    float v[4], a = 0.f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        v[i] = x[lane + 32 * i];
+        a = fmaxf(a, fabsf(v[i]));
+    }
+    const float s = pow2_scale(warp_max(a));
+    const float inv = s == 0.0f ? 0.0f : 1.0f / s;
+    if constexpr (OUT_E4M3) {
+        uint8_t* o = static_cast<uint8_t*>(q_out) + ((size_t) r * heads + h) * kIdxDim;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) o[lane + 32 * i] = to_e4m3(v[i] * inv);
+    } else {
+        float* o = static_cast<float*>(q_out) + ((size_t) r * heads + h) * kIdxDim;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) o[lane + 32 * i] = from_e4m3(to_e4m3(v[i] * inv));
+    }
+    if (lane == 0) qw[(size_t) r * heads + h] = kw[(size_t) r * ld_kw + kIdxDim + h] * s * head_scale;
 }
 
 __device__ __forceinline__ void unpack_nvfp4(uint2 a, uint8_t sc, __nv_bfloat16* dst) {
