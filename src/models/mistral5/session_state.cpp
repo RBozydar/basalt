@@ -251,7 +251,7 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
     kv.clear();
     core::ConversationKv k;
-    k.format = kCellFormat;
+    k.format = kCellFormat + (int) m_.kv_fmt();
     k.page_size = 1;
     k.cells = positions;
     k.head_dim = cs_;
@@ -310,7 +310,7 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
 model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "mistral5: positions past the context"};
     const size_t total = (size_t) positions * (size_t) cs_;
-    if (kv.size() != 1 || kv[0].format != kCellFormat || kv[0].cells != positions || kv[0].head_dim != cs_ ||
+    if (kv.size() != 1 || kv[0].format != kCellFormat + (int) m_.kv_fmt() || kv[0].cells != positions || kv[0].head_dim != cs_ ||
         kv[0].k.size() < total)
         return {model::Status::Error, "mistral5: a parked conversation has other cells"};
     if (model::Result r = ensured(std::max<int64_t>(positions, 1)); !r.ok()) return r;
@@ -364,7 +364,7 @@ model::Result Session::cells_source(std::vector<core::ConversationKvSource>& kv,
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
     kv.clear();
     auto& k = kv.emplace_back();
-    k.format = kCellFormat;
+    k.format = kCellFormat + (int) m_.kv_fmt();
     k.page_size = 1;
     k.cells = positions;
     k.head_dim = cs_;
@@ -382,7 +382,7 @@ model::Result Session::restore_cells_read(const std::vector<core::ConversationKv
                                           int64_t positions) {
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "mistral5: positions past the context"};
     const size_t total = cells_bytes(positions);
-    if (shapes.size() != 1 || shapes[0].format != kCellFormat || shapes[0].page_size != 1 ||
+    if (shapes.size() != 1 || shapes[0].format != kCellFormat + (int) m_.kv_fmt() || shapes[0].page_size != 1 ||
         shapes[0].cells != positions || shapes[0].head_dim != cs_ || kv.layers() != 1 || kv.bytes(0, 0) != total)
         return {model::Status::Error, "mistral5: a parked conversation has other cells"};
     for (int p = 1; p < 5; ++p)

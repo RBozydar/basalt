@@ -261,6 +261,14 @@ int main() {
         CHECK(9 * row == 6048);
         CHECK((m5::kv_row_bytes(m5::KvFmt::Bf16) + idx - row) * (1ull << 20) == 496 * kMiB);
     }
+    // Full-context dry run. Two MXFP4 matrices per expert, 17 bytes per block of 32 weights.
+    constexpr auto per_token = m5::sdsa_cell_bytes(8, m5::KvFmt::Nvfp4, true);
+    constexpr auto fp8 = m5::sdsa_cell_bytes(8, m5::KvFmt::Fp8, true);
+    constexpr uint64_t slot = 2ull * 3072 * 1024 / 32 * 17;
+    CHECK(m5::mtp_kv_fmt(m5::KvFmt::Nvfp4) == m5::KvFmt::Fp8);
+    CHECK(per_token == 4128 && fp8 == 6048);
+    CHECK(m5::sdsa_cell_bytes(8, m5::KvFmt::Nvfp4, false) == 3456);
+    CHECK((fp8 - per_token) * (1ull << 20) / slot == 602);
     // a cudaMalloc's device memory: whole 2 MiB pages past 1 MiB, 512-byte steps of shared pages below
     CHECK(basalt::core::cuda_malloc_bytes(4) == 512 && basalt::core::cuda_malloc_bytes(513) == 1024);
     CHECK(basalt::core::cuda_malloc_bytes(1ull << 20) == 1ull << 20 && basalt::core::cuda_malloc_bytes((1ull << 20) + 1) == 2ull << 20);

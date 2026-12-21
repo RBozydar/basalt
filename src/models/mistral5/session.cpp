@@ -145,8 +145,7 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
 // attention layer's key/value row and indexer key, then the MTP block's.
 std::vector<uint64_t> cell_sizes(const Geometry& g, KvFmt kv, bool mtp) {
     std::vector<uint64_t> per;
-    const int layers = g.sdsa_layers() + (mtp ? 1 : 0);
-    for (int i = 0; i < layers; ++i) per.insert(per.end(), {(uint64_t) kv_row_bytes(kv), (uint64_t) kIdxRowBytes});
+    sdsa_cell_sizes(g.sdsa_layers(), kv, mtp, [&](uint64_t b) { per.push_back(b); });
     return per;
 }
 
@@ -236,9 +235,7 @@ bool work_layout(Work& w, const Geometry& g, int R, int64_t context, PromptBuffe
 }
 
 uint64_t cell_bytes(const Geometry& g, KvFmt kv, bool mtp) {
-    uint64_t sum = 0;
-    for (const uint64_t b : cell_sizes(g, kv, mtp)) sum += (b + 15) / 16 * 16;
-    return sum;
+    return sdsa_cell_bytes(g.sdsa_layers(), kv, mtp);
 }
 
 uint64_t slot_bytes(const Geometry& g, bool mtp) {
@@ -443,7 +440,8 @@ bool Session::init(std::string& err) {
     caches_.assign((size_t) g_.sdsa_layers(), SdsaCache{});
     for (size_t i = 0; i < caches_.size(); ++i)
         caches_[i] = SdsaCache{(uint8_t*) at[2 * i], (uint8_t*) at[2 * i + 1], m_.kv_fmt(), cs_};
-    if (mtp) mtp_cache_ = SdsaCache{(uint8_t*) at[2 * caches_.size()], (uint8_t*) at[2 * caches_.size() + 1], m_.kv_fmt(), cs_};
+    if (mtp)
+        mtp_cache_ = SdsaCache{(uint8_t*) at[2 * caches_.size()], (uint8_t*) at[2 * caches_.size() + 1], mtp_kv_fmt(m_.kv_fmt()), cs_};
     // the state: one fixed region, backed with the first position (its pages zeroed; settle(0) clears the states)
     uint8_t* fixed = (uint8_t*) pk_.add_fixed(fixed_bytes(g_, mtp), err);
     if (!fixed) return false;

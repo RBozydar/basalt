@@ -241,15 +241,33 @@ void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w
 // ---- the sparse MQA ---------------------------------------------------------------------------------------------------
 
 /// A cache row's format: the release's FP8 (E4M3 codes, a power-of-two scale per 128 values), int8 (an absmax/127 scale per
-/// 128 values), or BF16 (the MTP block's).
-enum class KvFmt : int { Fp8 = 0, Int8 = 1, Bf16 = 2 };
-/// Bytes of one cached position: key then value, 256 values each, then 4 fp32 scales (key's two, value's two) unless BF16.
+/// 128 values), BF16, or NVFP4 (rotated K and V with an E4M3 scale per 16 values).
+enum class KvFmt : int { Fp8 = 0, Int8 = 1, Bf16 = 2, Nvfp4 = 3 };
+constexpr KvFmt mtp_kv_fmt(KvFmt f) { return f == KvFmt::Nvfp4 ? KvFmt::Fp8 : f; }
+/// NVFP4 stores 128 code bytes and 16 scales per vector. Both 8-bit formats append four fp32 scales.
 #ifdef __CUDACC__
 __host__ __device__
 #endif
-constexpr size_t kv_row_bytes(KvFmt f) { return f == KvFmt::Bf16 ? 4 * (size_t) kSdsaHeadDim : 2 * (size_t) kSdsaHeadDim + 16; }
+constexpr size_t kv_row_bytes(KvFmt f) {
+    if (f == KvFmt::Nvfp4) return 2 * (128 + 16);
+    return f == KvFmt::Bf16 ? 4 * (size_t) kSdsaHeadDim : 2 * (size_t) kSdsaHeadDim + 16;
+}
 /// Bytes of one indexer key: 128 E4M3 codes and an fp32 power-of-two scale.
 constexpr size_t kIdxRowBytes = kIdxDim + 4;
+
+// Same sequence of allocations for the pooled cell and the dry run. The drafter keeps FP8 with NVFP4 targets.
+template <class Add>
+constexpr void sdsa_cell_sizes(int layers, KvFmt fmt, bool mtp, Add add) {
+    for (int i = 0; i < layers + (mtp ? 1 : 0); ++i) {
+        add(kv_row_bytes(i == layers ? mtp_kv_fmt(fmt) : fmt));
+        add(kIdxRowBytes);
+    }
+}
+constexpr uint64_t sdsa_cell_bytes(int layers, KvFmt fmt, bool mtp) {
+    uint64_t sum = 0;
+    sdsa_cell_sizes(layers, fmt, mtp, [&](uint64_t b) { sum += (b + 15) / 16 * 16; });
+    return sum;
+}
 
 /// One SDSA layer's caches: rows by position.
 struct SdsaCache {

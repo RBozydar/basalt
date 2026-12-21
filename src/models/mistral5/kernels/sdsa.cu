@@ -78,16 +78,20 @@ __device__ float int8_group(const float (&x)[4], uint8_t* codes, int lane) {
     return s;
 }
 
-// A warp per (row, group of 128): groups 0, 1 the key's, 2, 3 the value's.
+// NVFP4 uses one warp per vector. Other formats use two warps per vector, one per group of 128.
 __device__ void kv_store_stage(const float* __restrict__ k, const float* __restrict__ v, int64_t ld,
                                const int32_t* __restrict__ pos, uint8_t* __restrict__ cache, int64_t cs, int fmt) {
     const int r = blockIdx.x, g = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const KvFmt f = (KvFmt) fmt;
+    uint8_t* row = cache + (size_t) pos[r] * cs;
+    if (f == KvFmt::Nvfp4) {
+        store_nvfp4((g ? v : k) + (size_t) r * ld, row + g * 144, lane);
+        return;
+    }
     const float* src = (g < 2 ? k : v) + (size_t) r * ld + (g & 1) * 128;
     float x[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) x[i] = src[lane + 32 * i];
-    const KvFmt f = (KvFmt) fmt;
-    uint8_t* row = cache + (size_t) pos[r] * cs;
     if (f == KvFmt::Bf16) {
         uint16_t* b = reinterpret_cast<uint16_t*>(row) + g * 128;
 #pragma unroll
@@ -619,13 +623,13 @@ __global__ void __launch_bounds__(kAttnThreads, kRowBlocksPerSm) attend_rows_ker
     attend_tiles_stage<F, true>(q, ld_q, pos, sel, heads, top_k, scale, cache, (size_t) cs, 1, nullptr, nullptr, out, r0);
 }
 
-template <bool Q8>
+template <bool Q8, bool NVFP4>
 __global__ void __launch_bounds__(kAttnThreads) merge_kernel(const int32_t* __restrict__ pos, int heads, int top_k,
                                                              int chunks, const Part* __restrict__ parts,
                                                              const float* __restrict__ outs, float* __restrict__ out,
                                                              bk::Q81Fm* __restrict__ out_q8, int r0) {
     bk::pdl_wait();
-    merge_stage<Q8>(pos, heads, top_k, chunks, parts, outs, out, out_q8, r0);
+    merge_stage<Q8, NVFP4>(pos, heads, top_k, chunks, parts, outs, out, out_q8, r0);
 }
 
 int attn_chunks(int top_k, int64_t max_keys) {
@@ -729,22 +733,19 @@ void launch_sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const 
     for (int r0 = 0; r0 < rows; r0 += slice) {
         const int n = std::min(slice, rows - r0);
         const dim3 agrid((unsigned) chunks, (unsigned) n);
+        auto launch = [&](auto kernel) {
+            bk::launch_pdl(kernel, agrid, dim3(kAttnThreads), 0, st, q, ld_q, pos, sel, heads, top_k, scale, c.kv,
+                           row_kv, cs, chunks, parts, outs, r0);
+        };
         switch (c.fmt) {
-            case KvFmt::Fp8:
-                bk::launch_pdl(attend_kernel<KvFmt::Fp8>, agrid, dim3(kAttnThreads), 0, st, q, ld_q, pos, sel, heads, top_k,
-                               scale, c.kv, row_kv, cs, chunks, parts, outs, r0);
-                break;
-            case KvFmt::Int8:
-                bk::launch_pdl(attend_kernel<KvFmt::Int8>, agrid, dim3(kAttnThreads), 0, st, q, ld_q, pos, sel, heads, top_k,
-                               scale, c.kv, row_kv, cs, chunks, parts, outs, r0);
-                break;
-            case KvFmt::Bf16:
-                bk::launch_pdl(attend_kernel<KvFmt::Bf16>, agrid, dim3(kAttnThreads), 0, st, q, ld_q, pos, sel, heads, top_k,
-                               scale, c.kv, row_kv, cs, chunks, parts, outs, r0);
-                break;
+            case KvFmt::Fp8: launch(attend_kernel<KvFmt::Fp8>); break;
+            case KvFmt::Int8: launch(attend_kernel<KvFmt::Int8>); break;
+            case KvFmt::Bf16: launch(attend_kernel<KvFmt::Bf16>); break;
+            case KvFmt::Nvfp4: launch(attend_kernel<KvFmt::Nvfp4>); break;
         }
         const dim3 mgrid((unsigned) heads, (unsigned) n);
-        bk::launch_pdl(merge_kernel<Q8>, mgrid, dim3(kAttnThreads), 0, st, pos, heads, top_k, chunks, parts, outs, out,
+        const auto merge = c.fmt == KvFmt::Nvfp4 ? merge_kernel<Q8, true> : merge_kernel<Q8, false>;
+        bk::launch_pdl(merge, mgrid, dim3(kAttnThreads), 0, st, pos, heads, top_k, chunks, parts, outs, out,
                        out_q8, r0);
     }
     check(Q8 ? "sdsa_attend_q8_1" : "sdsa_attend");
@@ -754,7 +755,8 @@ void launch_sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const 
 
 void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c, void* stream) {
     if (rows <= 0) return;
-    bk::launch_pdl(kv_store_kernel, dim3(rows), dim3(128), 0, (cudaStream_t) stream, k, v, ld, pos, c.kv, kv_stride(c),
+    const dim3 block(c.fmt == KvFmt::Nvfp4 ? 64 : 128);
+    bk::launch_pdl(kv_store_kernel, dim3(rows), block, 0, (cudaStream_t) stream, k, v, ld, pos, c.kv, kv_stride(c),
                    (int) c.fmt);
     check("kv_store");
 }
@@ -763,7 +765,8 @@ void kv_store_segs(const float* k, const float* v, int64_t ld, const int32_t* po
                    const SdsaSeg* segs, int nseg, int64_t kv_off, void* stream) {
     if (rows <= 0 || nseg <= 0) return;
     const int64_t stride = cs ? cs : (int64_t) kv_row_bytes(fmt);
-    bk::launch_pdl(kv_store_segs_kernel, dim3(rows), dim3(128), 0, (cudaStream_t) stream, k, v, ld, pos, segs, nseg, kv_off,
+    const dim3 block(fmt == KvFmt::Nvfp4 ? 64 : 128);
+    bk::launch_pdl(kv_store_segs_kernel, dim3(rows), block, 0, (cudaStream_t) stream, k, v, ld, pos, segs, nseg, kv_off,
                    stride, (int) fmt);
     check("kv_store_segs");
 }
@@ -967,19 +970,14 @@ void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const in
     if (heads > kSdsaMaxHeads) throw std::runtime_error("mistral5 sdsa_attend_rows: too many heads");
     const cudaStream_t st = (cudaStream_t) stream;
     const int64_t cs = kv_stride(c);
+    auto launch = [&](auto kernel) {
+        kernel<<<(unsigned) rows, kAttnThreads, 0, st>>>(q, ld_q, pos, sel, heads, top_k, scale, c.kv, cs, out, 0);
+    };
     switch (c.fmt) {
-        case KvFmt::Fp8:
-            attend_rows_kernel<KvFmt::Fp8><<<(unsigned) rows, kAttnThreads, 0, st>>>(q, ld_q, pos, sel, heads, top_k, scale,
-                                                                                     c.kv, cs, out, 0);
-            break;
-        case KvFmt::Int8:
-            attend_rows_kernel<KvFmt::Int8><<<(unsigned) rows, kAttnThreads, 0, st>>>(q, ld_q, pos, sel, heads, top_k, scale,
-                                                                                      c.kv, cs, out, 0);
-            break;
-        case KvFmt::Bf16:
-            attend_rows_kernel<KvFmt::Bf16><<<(unsigned) rows, kAttnThreads, 0, st>>>(q, ld_q, pos, sel, heads, top_k, scale,
-                                                                                      c.kv, cs, out, 0);
-            break;
+        case KvFmt::Fp8: launch(attend_rows_kernel<KvFmt::Fp8>); break;
+        case KvFmt::Int8: launch(attend_rows_kernel<KvFmt::Int8>); break;
+        case KvFmt::Bf16: launch(attend_rows_kernel<KvFmt::Bf16>); break;
+        case KvFmt::Nvfp4: launch(attend_rows_kernel<KvFmt::Nvfp4>); break;
     }
     check("sdsa_attend_rows");
 }
