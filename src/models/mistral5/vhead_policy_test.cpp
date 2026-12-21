@@ -198,6 +198,39 @@ int main() {
         check(m5::vhead_explicit_tier_bytes(12, -1, 3, 8, max) == max, "explicit slot bytes saturate on overflow");
     }
 
+    // Minimum tier budget: floor, invalid geometry, saturation, and a tight-card startup.
+    {
+        constexpr uint64_t kMiB = 1ull << 20;
+        constexpr uint64_t max = std::numeric_limits<uint64_t>::max();
+        constexpr uint64_t margin = 128 * kMiB;
+        check(m5::vhead_min_tier_bytes(1, 1, 1) == 512 * kMiB, "default tier floor");
+        check(m5::vhead_min_tier_bytes(0, 10, max) == 512 * kMiB, "zero layers use floor");
+        check(m5::vhead_min_tier_bytes(29, -1, max) == 512 * kMiB, "negative top_k uses floor");
+        check(m5::vhead_min_tier_bytes(-1, 10, max, 0) == margin, "negative layers keep margin");
+        check(m5::vhead_min_tier_bytes(29, 0, max, 0) == margin, "zero top_k keeps margin");
+        check(m5::vhead_min_tier_bytes(29, 10, 0, 0) == margin, "zero slot keeps margin");
+        check(m5::vhead_min_tier_bytes(1, 1, 1, max) == max, "custom tier floor");
+        check(m5::vhead_min_tier_bytes(2, 1, max) == max, "slot multiplication saturates");
+        check(m5::vhead_min_tier_bytes(1, 1, max - margin) == max, "exact maximum with margin");
+        check(m5::vhead_min_tier_bytes(1, 1, max - margin + 1) == max, "margin addition saturates");
+        const int max_int = std::numeric_limits<int>::max();
+        check(m5::vhead_min_tier_bytes(max_int, max_int, 1, 0) ==
+                  (uint64_t) max_int * (uint64_t) max_int + margin, "slot count uses wide multiplication");
+
+        constexpr uint64_t slot = 3342336;
+        constexpr uint64_t copies = 29ull * 10 * slot;
+        auto b = base_budget();
+        b.tier_headroom_bytes = m5::vhead_min_tier_bytes(29, 10, slot);
+        check(b.tier_headroom_bytes == copies + margin, "Nano tier keeps routed copies plus margin");
+        b.free_bytes = b.need_bytes + b.reserve_bytes + 1024 * kMiB;
+        check(!m5::vhead_proxy_fits(b), "Nano 1024 MiB refuses optional proxy");
+        check(1024 * kMiB >= copies, "Nano 1024 MiB still fits ten copies per layer");
+        b.free_bytes = b.need_bytes + b.reserve_bytes + 1400 * kMiB;
+        check(m5::vhead_proxy_fits(b), "Nano 1400 MiB allows optional proxy");
+        check(1400 * kMiB - b.proxy_bytes - b.ws_bytes >= copies + margin,
+              "Nano proxy leaves minimum tier and margin intact");
+    }
+
     if (g_fail == 0) std::printf("mistral5_vhead_policy_test: OK\n");
     return g_fail;
 }

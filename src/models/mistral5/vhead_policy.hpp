@@ -82,6 +82,16 @@ struct VheadProxyBudget {
     uint64_t ws_bytes = 0;              ///< mx_vhead_scratch_bytes()
 };
 
+/// Keep one routed token's expert copies per layer plus runtime and allocation-granule headroom.
+inline uint64_t vhead_min_tier_bytes(int layers, int top_k, uint64_t slot, uint64_t floor_bytes = 512ull << 20) {
+    constexpr uint64_t max = std::numeric_limits<uint64_t>::max();
+    constexpr uint64_t margin = 128ull << 20;
+    const uint64_t slots = layers > 0 && top_k > 0 ? (uint64_t) layers * (uint64_t) top_k : 0;
+    if (slots && slot > max / slots) return max;
+    const uint64_t bytes = slots * slot;
+    return std::max(floor_bytes, bytes > max - margin ? max : bytes + margin);
+}
+
 /// Device bytes of an explicit placement, matching the tier's whole-layer rounding and expert-count limit.
 inline uint64_t vhead_explicit_tier_bytes(int64_t expert_cache, int64_t diag_tier_vram, int layers, int experts,
                                          uint64_t slot) {

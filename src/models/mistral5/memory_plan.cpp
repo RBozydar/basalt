@@ -179,10 +179,11 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     if (p.why.empty()) {
         VheadProxyBudget vb;
         vb.head_supported = kernels::mx_vhead_supported((int) g.n_embd, (int) g.n_vocab, 1);
-        vb.free_bytes = free_b;
+        // The live start's gpu_mem_info() reading has already paid for its context.
+        vb.free_bytes = free_b > kContextBytes ? free_b - kContextBytes : 0;
         vb.need_bytes = sz.need;
         vb.reserve_bytes = c.reserve;
-        vb.tier_headroom_bytes = 512ull << 20;
+        vb.tier_headroom_bytes = vhead_min_tier_bytes(layers, g.n_used, slot);
         vb.explicit_tier_bytes = vhead_explicit_tier_bytes(req.expert_cache, req.diag_tier_vram, layers, g.n_expert, slot);
         vb.proxy_bytes = vb.head_supported ? kernels::mx_vproxy_bytes((int) g.n_embd, g.n_vocab) : 0;
         vb.ws_bytes = vb.head_supported ? kernels::mx_vhead_scratch_bytes() : 0;

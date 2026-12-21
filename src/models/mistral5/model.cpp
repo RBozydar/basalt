@@ -482,7 +482,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         vb.free_bytes = free_b;
         vb.need_bytes = need;
         vb.reserve_bytes = (uint64_t) reserve.mib * kMiB;
-        vb.tier_headroom_bytes = 512ull * kMiB;
+        vb.tier_headroom_bytes = vhead_min_tier_bytes((int) pack_.experts.size(), g.n_used, expert_slot(pack_.experts));
         vb.explicit_tier_bytes = vhead_explicit_tier_bytes(req.expert_cache, req.diag_tier_vram,
                                                          (int) pack_.experts.size(), g.n_expert, expert_slot(pack_.experts));
         vb.proxy_bytes = vb.head_supported ? basalt::kernels::mx_vproxy_bytes((int) E, V) : 0;
