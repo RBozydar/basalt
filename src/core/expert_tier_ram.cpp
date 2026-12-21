@@ -18,9 +18,6 @@
 #include <system_error>
 #include <utility>
 #include <vector>
-#if !defined(_WIN32)
-#include <sys/mman.h>
-#endif
 
 namespace basalt::core {
 
@@ -45,15 +42,7 @@ void ExpertTier::enable_down_shadow() {
     }
     down_shadows_.reset(new (std::nothrow) DownShadow[(size_t) n_layers_ * n_expert_]);
     if (!down_shadows_) { stop_down_shadow(); return; }
-#if !defined(_WIN32)
-    void* arena = mmap(nullptr, down_shadow_cap_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (arena != MAP_FAILED) {
-        down_shadow_arena_ = static_cast<uint8_t*>(arena);
-        madvise(arena, down_shadow_cap_, MADV_HUGEPAGE);
-    }
-#else
-    down_shadow_arena_ = static_cast<uint8_t*>(platform::alloc_aligned(down_shadow_cap_, 64));
-#endif
+    down_shadow_arena_ = static_cast<uint8_t*>(platform::alloc_virtual_huge(down_shadow_cap_));
     if (!down_shadow_arena_) { stop_down_shadow(); return; }
     try { down_shadow_thread_ = std::thread(&ExpertTier::repack_down_shadows, this); }
     catch (const std::system_error&) { stop_down_shadow(); }
@@ -67,7 +56,7 @@ const void* ExpertTier::down_shadow(int layer, int e, const uint8_t* blob) {
     if (state != 0) return nullptr;
     const auto& f = fmt_[(size_t) layer];
     if (has_per_expert(layer) || f.relu2_cap <= 0.f || f.d_type != GGML_TYPE_MXFP4 ||
-        f.n_embd % 128 || f.n_ff % 64 || ram_idx_[(size_t) layer * n_expert_ + e] < 0) return nullptr;
+        f.n_embd % 128 || f.n_ff % 64) return nullptr;
     if (!entry.state.compare_exchange_strong(state, 1, std::memory_order_acq_rel)) return nullptr;
     std::unique_lock lock(down_shadow_mutex_, std::try_to_lock);
     if (!lock.owns_lock() || down_shadow_stop_ || down_shadow_count_ == down_shadow_queue_.size()) {
@@ -101,7 +90,7 @@ void ExpertTier::repack_down_shadows() {
         const uint64_t used = down_shadow_used_.load(std::memory_order_relaxed);
         if (bytes > down_shadow_cap_ - used) { entry.state.store(3, std::memory_order_release); continue; }
         if (platform::available_memory() < (8ull << 30) + bytes) {
-            entry.state.store(0, std::memory_order_release);
+            entry.state.store(3, std::memory_order_release);
             continue;
         }
         auto* dst = down_shadow_arena_ + used;
@@ -120,13 +109,7 @@ void ExpertTier::stop_down_shadow() {
     down_shadow_cv_.notify_one();
     if (down_shadow_thread_.joinable()) down_shadow_thread_.join();
     down_shadows_.reset();
-    if (down_shadow_arena_) {
-#if !defined(_WIN32)
-        munmap(down_shadow_arena_, down_shadow_cap_);
-#else
-        platform::free_aligned(down_shadow_arena_);
-#endif
-    }
+    platform::free_virtual_huge(down_shadow_arena_, down_shadow_cap_);
     down_shadow_arena_ = nullptr;
     down_shadow_source_ = platform::MappedFile{};
     down_shadow_cap_ = 0;

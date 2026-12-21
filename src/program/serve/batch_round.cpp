@@ -694,6 +694,7 @@ bool Runtime::batch_round() {
     int round_win_rows = 0;
     int round_draft_groups = 0;
     bool round_cold_or_reading = any_reading;
+    bool round_draft_cold = false;
     const auto group_busy_reading = [&](const std::vector<size_t>& group) {
         for (const size_t i : group)
             if (wins[i].reading) return true;
@@ -816,6 +817,7 @@ bool Runtime::batch_round() {
         } resume;
         // the tokens go out while the drafter runs (a model whose drafts are read lazily leaves it running to here)
         for (const size_t i : group) slot_window_emit(act[i], wins[i]);
+        bool group_drafted = false;
         if (!ds.empty()) {
             const Clock::time_point draft0 = Clock::now();
             const basalt::model::Result r = ds[0]->draft_batch(ds.data(), anchors.data(), dpos.data(), dn.data(), (int) ds.size());
@@ -824,20 +826,25 @@ bool Runtime::batch_round() {
             round_draft_ms += draft_ms;
             if (!r.ok() && r.status != basalt::model::Status::NotImplemented) return failed(r.message);
             for (const size_t i : group) wins[i].drafting = r.ok() && wins[i].want > 0;
-            if (r.ok()) ++round_draft_groups;
+            if (r.ok()) {
+                ++round_draft_groups;
+                group_drafted = true;
+                if (ds[0]->batch_draft_cold()) round_draft_cold = true;
+            }
         }
         stats_lookups_end();
         for (const size_t i : group) {
             if (!slot_window_end(act[i], wins[i])) return false;
             round_draft_end_ms += wins[i].draft_end_ms;
         }
+        if (group_drafted && ds[0]->batch_draft_cold()) round_draft_cold = true;
         basalt::model::beside_yield().store(false, std::memory_order_release);
     }
     // (a round that reads prompt rows is not the steady state the group means follow: they stay out of them)
     if (bandits && n_act > 1 && !any_reading) gpolicy.observe_round(round_win_rows, round_win_ms);
     const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
     if (bandits) spolicy.observe(round_tokens, round_ms);
-    if (dcost_on && n_act > 1 && !round_cold_or_reading && !groups.empty()) {
+    if (dcost_on && n_act > 1 && !round_cold_or_reading && !round_draft_cold && !groups.empty()) {
         const double inv_g = 1.0 / (double) groups.size();
         const double draft_total = round_draft_groups > 0 ? (round_draft_ms + round_draft_end_ms) : 0.0;
         const double draft_only_ms = round_draft_groups > 0 ? draft_total / (double) round_draft_groups : 0.0;

@@ -342,6 +342,8 @@ public:
     /// The last decode_batch window, including driver-owned capture and first-use work.
     virtual bool batch_window_cold() const { return window_cold(); }
     virtual double batch_window_capture_ms() const { return window_capture_ms(); }
+    /// True when the last draft_batch ran uncaptured or captured a new graph: its time is not steady-state drafter overhead.
+    virtual bool batch_draft_cold() const { return false; }
     /// Totals for adaptive copies into the devices that run layers, evictions to RAM, and the copy worker.
     virtual core::DecodeHostTiming::AdaptStats decode_adapt_stats() const { return {}; }
     virtual int prompt_fold_window() const { return 1; }
@@ -557,6 +559,34 @@ public:
                                       const PrefillCallbacks& = {}) {
         (void) rows; (void) n_rows; (void) pos; (void) grid;
         return {Status::NotImplemented, "this model takes no images"};
+    }
+};
+
+/// Per-batch-window cold/capture accounting used by BatchSession (batch_driver.hpp): stays decoupled from solo
+/// window_cold() / window_capture_ms() so a warm captured batch never inherits stale solo state.
+struct BatchWindowTiming {
+    bool cold = false;
+    double capture_ms = 0.0;
+
+    void reset() {
+        cold = false;
+        capture_ms = 0.0;
+    }
+    void record_solo(const ModelSession& s) {
+        cold = s.window_cold();
+        capture_ms = s.window_capture_ms();
+    }
+    void accumulate_fallback(const ModelSession& s) {
+        cold = cold || s.window_cold();
+        capture_ms += s.window_capture_ms();
+    }
+    void record_uncaptured(const ModelSession& s) {
+        cold = s.window_cold();
+        capture_ms = s.window_capture_ms();
+    }
+    void record_cold(double cap_ms = 0.0) {
+        cold = true;
+        capture_ms = cap_ms;
     }
 };
 

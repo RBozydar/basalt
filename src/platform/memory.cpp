@@ -606,6 +606,28 @@ void* alloc_region(uint64_t bytes, RegionBacking& got, std::string& note, const 
     return p;
 }
 
+void* alloc_virtual_huge(size_t bytes) {
+    if (bytes == 0) return nullptr;
+#if defined(_WIN32)
+    return VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+    void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) return nullptr;
+    advise_hugepages(p, bytes);
+    return p;
+#endif
+}
+
+void free_virtual_huge(void* p, size_t bytes) {
+    if (!p) return;
+#if defined(_WIN32)
+    (void) bytes;
+    (void) VirtualFree(p, 0, MEM_RELEASE);
+#else
+    (void) munmap(p, bytes);
+#endif
+}
+
 void* alloc_reclaimable(size_t bytes) {
     if (bytes == 0) return nullptr;
 #if defined(_WIN32)

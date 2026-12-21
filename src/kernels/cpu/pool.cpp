@@ -577,6 +577,7 @@ int ExpertPool::part_row_gran(int part, int parts, int rows, int gran) const {
 }
 
 void ExpertPool::prefetch_until_ready(int e, const uint8_t* p, size_t bytes) const {
+    if (mjobs_[e].down_shadow) return;
     // into L2 (a part is tens of KB, more than L1 holds) by a load a cache line, checking every 4 KB whether the wait is
     // already over: a software prefetch is a hint the core drops when its miss queue is full (on Zen 5 most of these were)
     uint64_t acc = 0;

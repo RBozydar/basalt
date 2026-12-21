@@ -250,6 +250,7 @@ void PromptPath::free_all() {
     eb_ = ExpertBufs{};
     pass_streams_.clear();
     pass_io_.clear();
+    demand_ = false;
     hold_ = false;
     first_pending_ = false;
 }
@@ -266,11 +267,12 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     const bool want_demand = rows <= kDemandMaxRows && m_.tier() && m_.tier()->peers().empty();
     if (!began_) fit_ = kMaxChunk;   // a fresh read tries the widest buffers again
     int want = std::min(fit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
-    if (began_ && rows_ >= want && demand_ == want_demand) return true;
+    // Keep already-open pipelined buffers for short tail chunks; only re-open to widen or switch up from demand mode.
+    const bool need_pipelined = demand_ && !want_demand;
+    if (began_ && rows_ >= want && !need_pipelined) return true;
     if (began_) {
-        const bool mode_changed = demand_ != want_demand;
         if (!end(st, err)) return false;
-        if (mode_changed) {
+        if (need_pipelined) {
             fit_ = kMaxChunk;
             want = std::min(fit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
         }
@@ -282,17 +284,24 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     const int NE = g.n_expert, NL = g.n_moe;
     const uint64_t slot = m_.stage_slot();
     if (cudaStreamSynchronize(st) != cudaSuccess || !m_.experts()->prompt_begin(st, err) || cudaStreamSynchronize(st) != cudaSuccess) {
+        demand_ = false;
         if (err.empty()) err = "the session stream failed";
         return false;
     }
     tier->settle();
     const auto fallback = [&] {
-        demand_ = false;
         free_all();
         if (!restore_tier(st, err)) return false;
         basalt::log::warn("basalt mistral5", "no room for prompt buffers and staging, reading in decode windows");
         windows = true;
         return true;
+    };
+    const auto abort_begin = [&](std::string msg) {
+        free_all();
+        std::string restore_err;
+        (void) restore_tier(st, restore_err);
+        err = std::move(msg);
+        return false;
     };
     int most = 0;
     uint64_t off_bytes = 0;
@@ -328,10 +337,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         for (int round = 0;; ++round) {
             const uint64_t need = own + extra + (uint64_t) banks * (uint64_t) most * slot;   // above the tier's floor
             size_t free_raw = 0, total_b = 0;
-            if (core::gpu_mem_info(&free_raw, &total_b) != cudaSuccess) {
-                err = "cannot query free memory for the prompt path";
-                return false;
-            }
+            if (core::gpu_mem_info(&free_raw, &total_b) != cudaSuccess)
+                return abort_begin("cannot query free memory for the prompt path");
             const uint64_t lent_b = tier->lent_bytes();
             const uint64_t free_b = free_raw + lent_b;
             const uint64_t avail = free_b > tier->free_floor() ? free_b - tier->free_floor() : 0;
@@ -344,10 +351,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
                     round < 8 && tier->partial_lend()) {
                     const uint64_t free_above_floor = free_raw > tier->free_floor() ? free_raw - tier->free_floor() : 0;
                     const bool topped = tier->lend(free_above_floor + bank_b, true, preserve, staged_layers);
-                    if (tier->tier_failed()) {
-                        err = "could not move the expert copies for the prompt";
-                        return false;
-                    }
+                    if (tier->tier_failed())
+                        return abort_begin("could not move the expert copies for the prompt");
                     if (topped && tier->lent_bytes() > lent_b) {
                         tier->settle();
                         count_off();
@@ -360,10 +365,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             // some up: each round asks for what the experts off the card need by then
             const uint64_t short_b = need - avail;
             const bool lent = round < 8 && tier->partial_lend() && tier->lend(need, true, preserve, staged_layers);
-            if (tier->tier_failed()) {
-                err = "could not move the expert copies for the prompt";
-                return false;
-            }
+            if (tier->tier_failed())
+                return abort_begin("could not move the expert copies for the prompt");
             if (!lent && extra_chunks > 0) {   // step down extra pass chunks before shrinking rows_
                 --extra_chunks;
                 extra = (uint64_t) extra_chunks * chunk_bytes;
@@ -393,17 +396,16 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         pass = 1;
         if (!demand_ && most > 0 && rows > rows_) {
             size_t free_b = 0, total_b = 0;
-            if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
-                err = "cannot query free memory for prompt passes";
-                return false;
-            }
+            if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess)
+                return abort_begin("cannot query free memory for prompt passes");
             const uint64_t need = tier->free_floor() + own + (uint64_t) banks * (uint64_t) most * slot;
             free_b += tier->lent_bytes();
             const uint64_t spare = free_b > need ? free_b - need : 0;
             pass = (int) std::min<uint64_t>({(uint64_t) kMaxPass, 1 + spare / (rows_ * pass_row_bytes(g)),
                                             (uint64_t) ((rows + rows_ - 1) / rows_)});
         }
-        if (!m_.experts()->prompt_begin(st, err) || cudaStreamSynchronize(st) != cudaSuccess) return false;
+        if (!m_.experts()->prompt_begin(st, err) || cudaStreamSynchronize(st) != cudaSuccess)
+            return abort_begin(err.empty() ? "the session stream failed" : err);
         bufs_.base = tier->lent_data();
         loan = tier->lent_bytes();
         bufs_.left = loan;
@@ -411,31 +413,25 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         const cudaError_t status = alloc_all();
         if (status == cudaSuccess) break;
         cudaGetLastError();
-        if (status != cudaErrorMemoryAllocation) {
-            free_all();
-            err = std::string("cannot prepare the prompt buffers: ") + cudaGetErrorString(status);
-            return false;
-        }
+        if (status != cudaErrorMemoryAllocation)
+            return abort_begin(std::string("cannot prepare the prompt buffers: ") + cudaGetErrorString(status));
         free_all();
+        demand_ = want_demand;
         // Ask for a contiguous loan covering work and staging banks before stepping down pass chunks or rows.
         const uint64_t contiguous_need =
             work_bytes(rows_) + (uint64_t) banks * (uint64_t) most * slot + (uint64_t) banks * 4096;
         if (!topup_tried && tier->partial_lend() && tier->lent_bytes() < contiguous_need) {
             topup_tried = true;
             size_t free_raw = 0, total_b = 0;
-            if (core::gpu_mem_info(&free_raw, &total_b) != cudaSuccess) {
-                err = "cannot query free memory for the prompt path";
-                return false;
-            }
+            if (core::gpu_mem_info(&free_raw, &total_b) != cudaSuccess)
+                return abort_begin("cannot query free memory for the prompt path");
             const uint64_t free_above_floor = free_raw > tier->free_floor() ? free_raw - tier->free_floor() : 0;
             const uint64_t need_topup = free_above_floor + contiguous_need;
             const uint64_t preserve = kMargin + input_bytes(g, rows_, true);
             const uint64_t lent_before = tier->lent_bytes();
             const bool topped = tier->lend(need_topup, true, preserve, staged_layers);
-            if (tier->tier_failed()) {
-                err = "could not move the expert copies for the prompt";
-                return false;
-            }
+            if (tier->tier_failed())
+                return abort_begin("could not move the expert copies for the prompt");
             if (topped && (tier->lent_bytes() > lent_before || lent_before == 0)) {
                 tier->settle();
                 count_off();
@@ -464,9 +460,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         int32_t* io = ok ? (int32_t*) bufs_.take((size_t) 2 * rows_ * 4, ok) : nullptr;
         if (!ok) {   // fewer chunks a pass: those that fit
             if (cudaGetLastError() == cudaErrorMemoryAllocation) break;
-            free_all();
-            err = "cannot allocate the prompt pass";
-            return false;
+            return abort_begin("cannot allocate the prompt pass");
         }
         pass_streams_.push_back(sb);
         pass_io_.push_back(io);
@@ -494,11 +488,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
                 Staged x{0, e, tier->host_blob(l, e), m_.pack().experts[(size_t) l].blob_bytes};
                 x.batch = x.host && tier->pinned_blob(l, e) != nullptr;
                 if (!x.host) {   // a second card's home
-                    if (!src.peer || nb >= bounce_.n) {
-                        free_all();
-                        err = "expert " + std::to_string(e) + " of layer " + std::to_string(l) + " has no place to copy from";
-                        return false;
-                    }
+                    if (!src.peer || nb >= bounce_.n)
+                        return abort_begin("expert " + std::to_string(e) + " of layer " + std::to_string(l) + " has no place to copy from");
                     x.peer = src.peer, x.card = tier->peer_card_index(l), x.bk = nb++;
                 }
                 // Layers 0 and 1 start at the front of each staging half. Store displaced
@@ -520,11 +511,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
                 uint8_t* to = staging_[demand_ ? 0 : (l & 1)] + (size_t) x.k * slot;
                 dev = to;
                 if (save) {
-                    if (cudaMemcpyAsync(to, save, x.bytes, cudaMemcpyDeviceToDevice, copy_) != cudaSuccess) {
-                        free_all();
-                        err = "cannot stage a displaced expert";
-                        return false;
-                    }
+                    if (cudaMemcpyAsync(to, save, x.bytes, cudaMemcpyDeviceToDevice, copy_) != cudaSuccess)
+                        return abort_begin("cannot stage a displaced expert");
                     x.ready = true;
                     ++ready;
                 }
@@ -536,22 +524,16 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     }
     if (ready) {
         basalt::log::info("basalt mistral5", "prompt path: %d first-pass experts staged on the card", ready);
-        if (cudaStreamSynchronize(copy_) != cudaSuccess) {
-            free_all();
-            err = "cannot finish staging displaced experts";
-            return false;
-        }
+        if (cudaStreamSynchronize(copy_) != cudaSuccess)
+            return abort_begin("cannot finish staging displaced experts");
     }
     if (reused)
         basalt::log::info("basalt mistral5", "prompt path: reading %d experts from the unused %llu MiB of the loan", reused,
                           (unsigned long long) (untouched >> 20));
-    cudaMemcpyAsync((void*) up_ptrs_, up.data(), up.size() * sizeof(void*), cudaMemcpyHostToDevice, st);
-    cudaMemcpyAsync((void*) dn_ptrs_, dn.data(), dn.size() * sizeof(void*), cudaMemcpyHostToDevice, st);
-    if (cudaStreamSynchronize(st) != cudaSuccess) {
-        free_all();
-        err = "cannot write the prompt's expert tables";
-        return false;
-    }
+    if (cudaMemcpyAsync((void*) up_ptrs_, up.data(), up.size() * sizeof(void*), cudaMemcpyHostToDevice, st) != cudaSuccess ||
+        cudaMemcpyAsync((void*) dn_ptrs_, dn.data(), dn.size() * sizeof(void*), cudaMemcpyHostToDevice, st) != cudaSuccess ||
+        cudaStreamSynchronize(st) != cudaSuccess)
+        return abort_begin("cannot write the prompt's expert tables");
     began_ = true;
     return true;
 }

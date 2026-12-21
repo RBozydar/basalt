@@ -108,6 +108,7 @@ struct BatchScratch {
         // One chain in flight. Its first draft_end waits for both packed results in io_h.
         uint64_t generation = 0;
         int rows = 0;
+        bool cold = false;
         std::optional<cudaError_t> completion;
         model::BatchShared shared;
     } dr;
@@ -187,6 +188,7 @@ public:
     /// The slots' drafts in one chain, a row a slot (the window kernels: each row's picks are its own chain's).
     model::Result draft_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n,
                               int count) override;
+    bool batch_draft_cold() const override { return m_.batch().dr.cold; }
 
     // session_prompt.cpp
     model::Result prefill_chunk(const model::PrefillRequest& r) override;

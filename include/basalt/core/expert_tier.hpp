@@ -368,6 +368,8 @@ public:
     const uint8_t* host_blob(int layer, int e) const;
     /// Enables a bounded, unpinned cache; no expert is transposed until its first CPU visit.
     void enable_down_shadow();
+    /// Reads only immutable tier metadata and synchronized shadow state, so the doorbell thread can request a shadow.
+    /// Its source is permanent RAM or a separate read-only model mapping, independent of mutable RAM slot assignments.
     const void* down_shadow(int layer, int e, const uint8_t* blob);
     /// The pinned RAM bytes of (layer, e) when it is page-locked in host RAM (even if also resident on main VRAM), else null.
     const uint8_t* pinned_blob(int layer, int e) const;

@@ -133,11 +133,12 @@ void ExpertTier::forget_use() {
 void ExpertTier::note_prompt_counts(int layer, const int32_t* bounds, int n_expert) {
     if (frozen() || heat_.empty() || layer < 0 || layer >= n_layers_ || !bounds || n_expert != n_expert_) return;
     const size_t base = (size_t) layer * n_expert_;
+    const uint64_t now = ++tick_;
     for (int e = 0; e < n_expert_; ++e) {
         const int64_t count = (int64_t) bounds[e + 1] - bounds[e];
         if (count <= 0) continue;
         heat_[base + e] += std::min<float>((float) count, 8.0f);
-        stamp_[base + e] = ++tick_;
+        stamp_[base + e] = now;
     }
 }
 

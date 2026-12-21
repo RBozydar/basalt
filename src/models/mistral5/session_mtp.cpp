@@ -117,9 +117,10 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
 
 model::Result Session::draft_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n,
                                    int count) {
+    BatchScratch& b = m_.batch();
+    b.dr.cold = false;
     if (count <= 1 || !m_.mtp() || m_.batch_rows() < count || count > bk::kWindowSegsMax)
         return model::ModelSession::draft_batch(peers, anchors, pos, n, count);
-    BatchScratch& b = m_.batch();
     std::vector<Session*> on;
     std::vector<int> at;   // the peers' indices
     int most = 0;
@@ -190,11 +191,14 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
         if (core::CapturedGraph* cached = sh.graphs.find(key)) {
             if (!cached->launch(stream_, err)) return fail(err);
         } else if (uint8_t* seen = sh.seen.find(key); seen == nullptr) {
+            b.dr.cold = true;
             sh.seen.insert(key, uint8_t(model::BatchShared::kSeenOnce));
             draft_rows(rows, most, most_keys);
         } else if (*seen == model::BatchShared::kGraphless || model::batch_capture_held().load(std::memory_order_relaxed)) {
+            b.dr.cold = true;
             draft_rows(rows, most, most_keys);
         } else {
+            b.dr.cold = true;
             sh.graphs.make_room();
             core::CapturedGraph gr;
             if (!gr.begin(stream_, err)) return fail(err);
@@ -267,8 +271,10 @@ bool Session::run_draft_steps(int j0, int j1, int64_t keys, std::string& err) {
         if (it != ds_.graphs.end()) {
             if (!it->second.launch(stream_, err)) return false;
         } else if (ds_.direct.insert(key).second || ds_.nocapture.count(key) != 0) {
+            m_.batch().dr.cold = true;
             draft_chain(j0, j1, keys);
         } else {
+            m_.batch().dr.cold = true;
             core::CapturedGraph gr;
             bool ok = gr.begin(stream_, err);
             if (ok) {

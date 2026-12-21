@@ -2,6 +2,7 @@
 // chances or max-min fair over its own window, and the first-fit groups that run as one batch (CPU).
 #include "program/serve/batch_plan.hpp"
 #include "program/serve/prompt_window.hpp"
+#include "basalt/model/adapter.hpp"
 #include "basalt/model/prefill_yield.hpp"
 
 #include <algorithm>
@@ -925,6 +926,67 @@ int run_batch_plan_test() {
         for (int i = 0; i < 3; ++i) ndc.observe_overhead(10.0, 4.0, true);
         check(ndc.draft_ms() > 9.0 && ndc.fixed_ms() > 3.5,
               "DraftCost: sustained drafter and fixed overhead regime shifts pass 3-streak guard");
+    }
+
+    {   // Warm verifier + cold drafter suppression and decoupled batch_window_cold / capture_ms accounting
+        struct ColdStub final : basalt::model::ModelSession {
+            bool solo_cold = false, draft_cold = false, ready = true, captured = true;
+            double solo_cap_ms = 0.0;
+            basalt::model::BatchWindowTiming bt;
+            basalt::model::Result decode_window(const basalt::model::DecodeRequest&) override { return {}; }
+            basalt::model::Result prefill_chunk(const basalt::model::PrefillRequest&) override { return {}; }
+            bool window_cold() const override { return solo_cold; }
+            double window_capture_ms() const override { return solo_cap_ms; }
+            bool batch_window_cold() const override { return bt.cold; }
+            double batch_window_capture_ms() const override { return bt.capture_ms; }
+            bool batch_draft_cold() const override { return draft_cold; }
+            basalt::model::Result decode_batch(ModelSession* const* peers, const basalt::model::DecodeRequest* reqs, int n) override {
+                bt.reset();
+                if (n == 1) { bt.record_solo(*peers[0]); return peers[0]->decode_window(reqs[0]); }
+                if (!ready) {
+                    for (int i = 0; i < n; ++i) {
+                        if (const auto r = peers[i]->decode_window(reqs[i]); !r.ok()) return r;
+                        bt.accumulate_fallback(*peers[i]);
+                    }
+                    return {};
+                }
+                if (!captured) bt.record_uncaptured(*this);
+                return {};
+            }
+        };
+        basalt::program::serve::DraftCost dc;
+        dc.set_experts(0, 0);
+        for (int i = 0; i < 16; ++i) dc.observe(4 + (i % 4) * 4, 5.0 + 0.1 * (4 + (i % 4) * 4));
+        for (int i = 0; i < 6; ++i) dc.observe_overhead(2.0, 0.4, true);
+        ColdStub s0, s1;
+        check(!s0.basalt::model::ModelSession::batch_draft_cold(), "ModelSession: batch_draft_cold defaults to false");
+        const auto observe_round = [&](const basalt::model::ModelSession& s, bool cold_or_reading, double dms, double fms) {
+            if (!cold_or_reading && !s.batch_draft_cold()) dc.observe_overhead(dms, fms, true);
+        };
+        s0.draft_cold = true;
+        for (int i = 0; i < 4; ++i) observe_round(s0, false, 80.0, 25.0);
+        check(std::fabs(dc.draft_ms() - 2.0) < 1e-6 && std::fabs(dc.fixed_ms() - 0.4) < 1e-6,
+              "DraftCost: warm verifier + cold drafter suppresses observe_overhead");
+        s0.draft_cold = false;
+        for (int i = 0; i < 4; ++i) observe_round(s0, false, 3.0, 0.7);
+        check(dc.draft_ms() > 2.2 && dc.fixed_ms() > 0.45,
+              "DraftCost: warm verifier + warm drafter records observe_overhead normally");
+
+        s0.solo_cold = true, s0.solo_cap_ms = 99.0, s1.solo_cap_ms = 12.0;
+        basalt::model::ModelSession* peers[2] = {&s0, &s1};
+        basalt::model::DecodeRequest reqs[2]{};
+        check(s0.decode_batch(peers, reqs, 2).ok() && !s0.batch_window_cold() && s0.batch_window_capture_ms() == 0.0,
+              "BatchWindowTiming: warm captured decode_batch does not leak stale solo window_cold/capture_ms");
+        check(s0.decode_batch(peers, reqs, 1).ok() && s0.batch_window_cold() && s0.batch_window_capture_ms() == 99.0,
+              "BatchWindowTiming: n==1 forwards solo window_cold/capture_ms");
+        check(s0.decode_batch(peers, reqs, 2).ok() && !s0.batch_window_cold() && s0.batch_window_capture_ms() == 0.0,
+              "BatchWindowTiming: subsequent warm decode_batch resets solo cold/capture_ms");
+        s0.ready = false;
+        check(s0.decode_batch(peers, reqs, 2).ok() && s0.batch_window_cold() && s0.batch_window_capture_ms() == 111.0,
+              "BatchWindowTiming: !batch_ready fallback accumulates window_capture_ms for all i >= 0");
+        s0.ready = true, s0.captured = false;
+        check(s0.decode_batch(peers, reqs, 2).ok() && s0.batch_window_cold() && s0.batch_window_capture_ms() == 99.0,
+              "BatchWindowTiming: !batch_captured forwards window_cold/capture_ms");
     }
 
     std::printf("%s\n", failures ? "FAILED" : "all passed");

@@ -6,6 +6,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -35,6 +36,12 @@ void unlock_resident(void* p, uint64_t bytes);
 void* alloc_aligned(size_t bytes, size_t alignment);
 /// The matching release for `alloc_aligned`. A null is fine.
 void free_aligned(void* p);
+
+/// Anonymous host memory with a transparent huge-page hint where available; nullptr on failure.
+/// Release with free_virtual_huge and the same byte count.
+void* alloc_virtual_huge(size_t bytes);
+/// Release an allocation from alloc_virtual_huge. A null is fine.
+void free_virtual_huge(void* p, size_t bytes);
 
 /// Hints to the OS to back [p, p + bytes) with transparent huge pages when available (MADV_HUGEPAGE on Linux;
 /// no-op on Windows). A hint, never an error; null pointers and ranges smaller than 2 MiB are ignored. On Linux,
