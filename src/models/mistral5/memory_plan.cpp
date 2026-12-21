@@ -6,6 +6,7 @@
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/ram_load.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/kernels/mx_vhead.hpp"
 #include "basalt/model/memory_plan.hpp"
 #include "basalt/models/vram_reserve.hpp"
@@ -204,7 +205,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     // (the tier keeps it free), and the pool's first pages
     c.kv_full = sz.cells + (uint64_t) sz.slots * slot_bytes(g, mtp);
     c.kv_per_token = cell_bytes(g, kv, mtp);
-    const core::ExpertTier::Reserve r = tier_reserve(g, sz, want, slot);
+    const bool elastic_kv = !req.diag_tier_frozen && req.expert_cache == 0 && req.diag_tier_vram < 0 && core::vmm::supported();
+    const core::ExpertTier::Reserve r = tier_reserve(g, sz, want, slot, elastic_kv);
 
     model::TierAsk t;
     for (const ExpertLayer& e : experts) t.blob.push_back(e.blob_bytes);

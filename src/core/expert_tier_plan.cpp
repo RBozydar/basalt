@@ -563,7 +563,8 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room) {
         std::string e;
         const bool ok = cache_.grow(all ? INT64_MAX : mapped + room, e);
         count_live();
-        if (!ok || !all)
+        // KV may still own the rest of the loan. Capacity-limited regrowth is a normal success.
+        if (!ok)
             basalt::log::warn(s_.area.c_str(), "VRAM expert tier takes back %.2f of its %.2f GiB lent (%lld MiB free)%s%s",
                               (double) (cache_.mapped_bytes() - mapped) / 1073741824.0, (double) lent / 1073741824.0, (long long) (free_b >> 20),
                               ok ? "" : ": ", e.c_str());
@@ -759,7 +760,7 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
 bool ExpertTier::await_reads(std::string& err) { return reads_.wait(err); }
 
 uint64_t ExpertTier::closed_wanted(uint64_t free_bytes) const {
-    uint64_t closed = 0;
+    uint64_t closed = lent_bytes_;   // mapped scratch is unavailable until its borrower finishes
     const bool tiered_copies = homes_.main == 0 && any_per_expert();
     if (lent_per_layer_ > 0) {
         const int64_t want = std::max(lent_per_layer_, planned_per_layer_);

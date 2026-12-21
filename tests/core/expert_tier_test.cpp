@@ -349,6 +349,33 @@ int main() {
             CHECK(bytes_right());
             run(200);   // and the restored tier keeps working
             CHECK(bytes_right());
+            // Hold part of a VMM loan like KV pages: partial reclaim, zero-room reclaim, then full reclaim.
+            CHECK(core::gpu_mem_info(&free_b, &total_b) == cudaSuccess);
+            CHECK(tier.lend((uint64_t) free_b - tier.free_floor() + arena / 2));
+            CHECK(core::gpu_mem_info(&free_b, &total_b) == cudaSuccess);
+            CHECK(tier.lend((uint64_t) free_b - tier.free_floor() + spec.lend_segment));
+            void* kv = nullptr;
+            CHECK(cudaMalloc(&kv, spec.lend_segment) == cudaSuccess);
+            CHECK(core::gpu_mem_info(&free_b, &total_b) == cudaSuccess);
+            const int64_t floor_mib = (int64_t) (tier.free_floor() >> 20);
+            const int64_t low = tier.slots();
+            CHECK(tier.closed_wanted(0) - tier.free_floor() > spec.lend_segment);
+            tier.set_free_floor((int64_t) ((free_b - spec.lend_segment) >> 20));
+            CHECK(tier.reclaim(err, /*restore=*/true));
+            const int64_t partial = tier.slots();
+            CHECK(partial > low && partial < full && tier.closed_wanted(0) > tier.free_floor());
+            CHECK(bytes_right());
+            CHECK(core::gpu_mem_info(&free_b, &total_b) == cudaSuccess);
+            tier.set_free_floor((int64_t) (free_b >> 20));
+            bool no_room = true;
+            CHECK(tier.reclaim(err, /*restore=*/true, &no_room));
+            CHECK(!no_room && tier.slots() == partial && tier.closed_wanted(free_b) > 0);
+            CHECK(bytes_right());
+            CHECK(cudaFree(kv) == cudaSuccess);
+            tier.set_free_floor(floor_mib);
+            CHECK(tier.reclaim(err, /*restore=*/true));
+            CHECK(tier.slots() == full && tier.closed_wanted(0) == 0);
+            CHECK(bytes_right());
         }
         cudaFreeHost(h_rows);
     }

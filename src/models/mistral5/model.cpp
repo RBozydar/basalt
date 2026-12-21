@@ -17,6 +17,7 @@
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/core/tier_policy.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/mx_vhead.hpp"
@@ -83,9 +84,11 @@ uint64_t expert_slot(const std::vector<ExpertLayer>& layers) {
     return slot;
 }
 
-core::ExpertTier::Reserve tier_reserve(const Geometry& g, const Sizing& sizing, int64_t context, uint64_t slot) {
+core::ExpertTier::Reserve tier_reserve(const Geometry& g, const Sizing& sizing, int64_t context, uint64_t slot, bool elastic_kv) {
     core::ExpertTier::Reserve res;
-    res.copies = sizing.need;
+    // Unmapped cells borrow the copies' segmented arena as the conversation grows.
+    const uint64_t initial_cells = std::min<uint64_t>(sizing.cells, 128ull << 20);
+    res.copies = elastic_kv ? sizing.need - (sizing.cells - initial_cells) : sizing.need;
     // Prompt buffers for at least an 8K-row chunk and staging for a layer's two-ahead copies of off-card experts.
     res.homes = sizing.need + PromptPath::reserve_bytes(g, context);
     res.per_off = 2 * slot;
@@ -598,7 +601,8 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     }
     core::PeerExperts::set_capacity(window_rows() * g.n_used);   // a second card takes a whole window's pairs in one launch
     tier_ = std::make_unique<core::ExpertTier>(std::move(s));
-    const core::ExpertTier::Reserve res = tier_reserve(g, sizing, ctx_, slot);
+    const bool elastic_kv = !req.diag_tier_frozen && req.expert_cache == 0 && req.diag_tier_vram < 0 && core::vmm::supported();
+    const core::ExpertTier::Reserve res = tier_reserve(g, sizing, ctx_, slot, elastic_kv);
     if (!tier_->open(res, tier_rows_, reads, err)) return false;
     stage_experts_ = g.n_expert;
     return true;

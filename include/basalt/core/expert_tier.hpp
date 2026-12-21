@@ -295,6 +295,8 @@ public:
     /// A prompt starts, which may change the topic: the use counts that pick the main card's victims start again (with
     /// ExpertTierSpec::victim_half_life; the slots keep their experts).
     void forget_use();
+    /// Prompt routing counts add bounded heat and recency before the tier restores its copies.
+    void note_prompt_counts(int layer, const int32_t* bounds, int n_expert);
     /// Looks up `ids[0..k)` of `layer` and stamps them as used; `layer`'s queued copies land first. The file experts
     /// among them start reading into the RAM tier (`reading`). An id of -1 (route_tail_skip dropped it) is `dropped`: no
     /// source, no stamp, and fetch, promote and the CPU's share pass it by.
@@ -687,7 +689,7 @@ private:
     void stop_down_shadow();
     void repack_down_shadows();
     std::unique_ptr<DownShadow[]> down_shadows_;
-    platform::MappedFile down_shadow_source_; // immutable source; RAM slots can be reassigned during promotion
+    platform::MappedFile down_shadow_source_; // needed only when RAM slots can be reassigned
     uint8_t* down_shadow_arena_ = nullptr;
     std::thread down_shadow_thread_;
     std::mutex down_shadow_mutex_;

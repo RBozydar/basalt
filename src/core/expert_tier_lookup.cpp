@@ -130,6 +130,17 @@ void ExpertTier::forget_use() {
     std::fill(heat_.begin(), heat_.end(), 0.0f);
 }
 
+void ExpertTier::note_prompt_counts(int layer, const int32_t* bounds, int n_expert) {
+    if (frozen() || heat_.empty() || layer < 0 || layer >= n_layers_ || !bounds || n_expert != n_expert_) return;
+    const size_t base = (size_t) layer * n_expert_;
+    for (int e = 0; e < n_expert_; ++e) {
+        const int64_t count = (int64_t) bounds[e + 1] - bounds[e];
+        if (count <= 0) continue;
+        heat_[base + e] += std::min<float>((float) count, 8.0f);
+        stamp_[base + e] = ++tick_;
+    }
+}
+
 bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err) {
     land(layer);
     if (tier_failed_) { err = s_.name + ": the VRAM expert tier could not be restored safely"; return false; }

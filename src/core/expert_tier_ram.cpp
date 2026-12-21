@@ -37,9 +37,12 @@ void ExpertTier::enable_down_shadow() {
     }
     down_shadow_cap_ = std::min<uint64_t>({needed, avail - reserve, uint64_t{16} << 30});
     if (!down_shadow_cap_) return;
-    auto source = platform::MappedFile::open_ro(s_.path, nullptr);
-    if (!source) return;
-    down_shadow_source_ = std::move(*source);
+    // A complete RAM tier never swaps its blobs; partial RAM and peer homes may reuse their slots.
+    if (homes_.main > 0 || homes_.ram != n_expert_) {
+        auto source = platform::MappedFile::open_ro(s_.path, nullptr);
+        if (!source) return;
+        down_shadow_source_ = std::move(*source);
+    }
     down_shadows_.reset(new (std::nothrow) DownShadow[(size_t) n_layers_ * n_expert_]);
     if (!down_shadows_) { stop_down_shadow(); return; }
 #if !defined(_WIN32)
@@ -72,7 +75,9 @@ const void* ExpertTier::down_shadow(int layer, int e, const uint8_t* blob) {
         return nullptr;
     }
     const size_t tail = (down_shadow_head_ + down_shadow_count_) % down_shadow_queue_.size();
-    down_shadow_queue_[tail] = {layer, e, down_shadow_source_.data() + blob_off_at(layer, e)};
+    const uint8_t* source = homes_.main == 0 && homes_.ram == n_expert_
+                                ? blob : down_shadow_source_.data() + blob_off_at(layer, e);
+    down_shadow_queue_[tail] = {layer, e, source};
     ++down_shadow_count_;
     lock.unlock();
     down_shadow_cv_.notify_one();
