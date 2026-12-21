@@ -20,7 +20,9 @@ __device__ __forceinline__ float mx4_fragment(const uint8_t* row, int u, int t, 
     lo1 = mx4_pair(q >> 16);
     hi0 = mx4_pair(q >> 4);
     hi1 = mx4_pair(q >> 20);
-    return mxfp4_scale(__ldg(block));
+    const uint8_t e = __ldg(block);
+    // Match OCP MX / prefill moe_mxfp8.cu: UE8M0 0xFF sentinel maps to 0.0f.
+    return e == 0xFFu ? 0.0f : mxfp4_scale(e);
 }
 
 template <int CT, int WPB, int Chains>

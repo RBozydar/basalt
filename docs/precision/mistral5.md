@@ -10,13 +10,13 @@ the release's own bits. The method is the [quality suite](quality-suite.md); the
 | Part | Format |
 | --- | --- |
 | Routed experts, and the MTP block's | MXFP4 (E2M1 codes, a power-of-two UE8M0 scale per 32 values), the release's nibbles and scales repacked bit for bit (ggml type 39); no gate matrix, an up and a down |
-| Attention, shared experts, dense MLPs, the indexer's queries, the MTP input projection | MXFP8 (E4M3 codes, a UE8M0 scale per 32 values) under the scales the release stores, rounded once from BF16 |
+| Attention, shared experts, dense MLPs, the indexer's queries, the MTP input projection | MXFP8 (E4M3 codes, a UE8M0 scale per 32 values) under the scales the release stores, rounded once from BF16; custom packs may also store non-head dense matrices in MXFP4 (ggml type 39, UE8M0 `0xFF` mapped to `0.0f` across both decode and prefill) |
 | DeltaProduct projections, output head | MXFP8 with the smallest power-of-two scale per 32 values that brings the largest magnitude within 448, rounded once from BF16 |
 | Routers, latent projections, decay and beta projections, the indexer's keys and head weights, token embedding | BF16 as stored |
 | Vision tower, merger, adapter | BF16 as stored |
 | Norms, convolutions, residual logits, router biases, decay terms | F32 |
 | DeltaProduct state | F32 |
-| Attention cache | one FP8 (E4M3) row of 528 bytes and one indexer row of 132 bytes a position (the release's own FP8 rows); `--kv int8` stores the attention rows as int8 with the same scales |
+| Attention cache | one FP8 (E4M3) row of 528 bytes and one indexer row of 132 bytes a position (the release's own FP8 rows; MTP uses the same FP8 layout); `--kv int8` stores the attention rows as int8 with the same scales; `--kv nvfp4` stores the 8 target SDSA layers as FWHT-256 rotated NVFP4 (288 bytes/pos) while keeping MTP on FP8 (`4,128 B/tok` total, saving `1,920 MiB` at 1M context) |
 
 Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in one step, and a pack holds one copy of each tensor.
 

@@ -21,7 +21,8 @@
 namespace basalt::models::mistral5 {
 
 namespace {
-constexpr int kCellFormat = 0x4d35;   // a conversation image of this model's cells: the range's bytes as they lie
+// Disjoint from the legacy untagged 0x4d35 format (shared by FP8 and INT8) so old images cannot restore under the wrong KV format.
+constexpr int kCellFormat = 0x4d40;
 }
 
 bool Session::ensure(int64_t positions, bool& refused, std::string& err) {

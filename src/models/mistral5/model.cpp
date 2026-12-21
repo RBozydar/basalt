@@ -678,28 +678,31 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
         for (const Mx8* m : planar_mats) max_bytes = std::max(max_bytes, mx8_bytes(m->rows, m->K));
         if (max_bytes > 0) {
             void* tmp = nullptr;
-            if (cudaMalloc(&tmp, max_bytes) == cudaSuccess) {
-                bool ok = true;
-                for (Mx8* m : planar_mats) {
-                    const size_t b = (size_t) mx8_bytes(m->rows, m->K);
-                    basalt::kernels::native_mxfp8_pack_planar(m->w, tmp, (int) m->K, (int) m->rows, nullptr);
-                    if (cudaMemcpyAsync(const_cast<uint8_t*>(m->w), tmp, b, cudaMemcpyDeviceToDevice, nullptr) !=
-                        cudaSuccess) {
-                        ok = false;
-                        break;
+            const cudaError_t alloc_err = cudaMalloc(&tmp, max_bytes);
+            if (alloc_err == cudaSuccess) {
+                struct FreeOnExit {
+                    void* ptr;
+                    ~FreeOnExit() { if (ptr) cudaFree(ptr); }
+                } guard{tmp};
+                try {
+                    for (Mx8* m : planar_mats) {
+                        const size_t b = (size_t) mx8_bytes(m->rows, m->K);
+                        basalt::kernels::native_mxfp8_pack_planar(m->w, tmp, (int) m->K, (int) m->rows, nullptr);
+                        const cudaError_t ce = cudaMemcpyAsync(const_cast<uint8_t*>(m->w), tmp, b, cudaMemcpyDeviceToDevice, nullptr);
+                        if (ce != cudaSuccess) return fail(std::string("planar MXFP8 repack copy failed: ") + cudaGetErrorString(ce));
                     }
-                }
-                if (ok && cudaDeviceSynchronize() == cudaSuccess) {
+                    const cudaError_t se = cudaDeviceSynchronize();
+                    if (se != cudaSuccess) return fail(std::string("planar MXFP8 repack sync failed: ") + cudaGetErrorString(se));
                     for (Mx8* m : planar_mats) m->planar = true;
-                } else {
-                    cudaFree(tmp);
-                    return fail("planar MXFP8 repack failed");
+                } catch (const std::exception& e) {
+                    return fail(std::string("planar MXFP8 repack failed: ") + e.what());
                 }
-                cudaFree(tmp);
-            } else {
+            } else if (alloc_err == cudaErrorMemoryAllocation) {
                 cudaGetLastError();
                 basalt::log::warn("basalt mistral5", "planar MXFP8 repack skipped (no %.1f MiB transient scratch)",
                                   (double) max_bytes / (double) kMiB);
+            } else {
+                return fail(std::string("planar MXFP8 scratch allocation failed: ") + cudaGetErrorString(alloc_err));
             }
         }
     }

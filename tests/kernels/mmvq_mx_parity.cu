@@ -597,8 +597,11 @@ void mmq_case(int rows, int cols, int T, bool bench) {
             const bool ok_lt = (ran_b == ran_p) && (!ran_b || host(d_yb, (size_t) T * rows) == host(d_yp, (size_t) T * rows));
             pmx::invalidate_dense_lt_cache(scr_b); pmx::invalidate_dense_lt_cache(scr_p);
             cudaFree(scr_b); cudaFree(scr_p);
-            std::snprintf(what, sizeof what, "prefill::mxfp8 planar [%d x %d] x %d cuBLASLt zero-copy bitwise vs block", rows, cols, T);
-            check(ok_lt, what);
+            if (!ran_b && !ran_p) std::printf("  prefill::mxfp8 planar [%d x %d] x %d cuBLASLt zero-copy SKIP\n", rows, cols, T);
+            else {
+                std::snprintf(what, sizeof what, "prefill::mxfp8 planar [%d x %d] x %d cuBLASLt zero-copy bitwise vs block", rows, cols, T);
+                check(ok_lt, what);
+            }
         }
         cudaFree(d_wp); cudaFree(d_yp); cudaFree(d_yb); cudaFree(d_blk);
     }
@@ -848,10 +851,11 @@ void mx4_case(int rows, int K, bool bench, bool edge = false) {
         for (int b = 0; b < nb; ++b) {
             uint8_t* p = w.data() + (r * nb + b) * 17;
             p[0] = edge ? scales[r % 5] : 120 + rng() % 3;
+            const bool nan_scale = (p[0] == 255);
             for (int j = 0; j < 16; ++j) {
                 const uint8_t pair = p[1 + j] = edge ? (b == r % 4 && j == 0) : rng();
-                row[b * 32 + j] = std::ldexp(double(val[pair & 15]), p[0] - 128);
-                row[b * 32 + j + 16] = std::ldexp(double(val[pair >> 4]), p[0] - 128);
+                row[b * 32 + j] = nan_scale ? 0.0 : std::ldexp(double(val[pair & 15]), p[0] - 128);
+                row[b * 32 + j + 16] = nan_scale ? 0.0 : std::ldexp(double(val[pair >> 4]), p[0] - 128);
             }
         }
         for (int c = 0; c < cols; ++c) {

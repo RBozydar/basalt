@@ -14,16 +14,6 @@
 #include <random>
 #include <vector>
 
-namespace basalt::models::mistral5 {
-void sdsa_store_prepare_e4m3(const float* k, const float* v, int64_t ld, const float* q, const float* kw, int64_t ld_kw,
-                             const float* k_norm, const float* k_bias, float eps, const int32_t* pos, int rows, int heads,
-                             float head_scale, const SdsaCache& c, uint8_t* q8, float* qw, void* stream);
-void sdsa_store_prepare_e4m3_segs(const float* k, const float* v, int64_t ld, const float* q, const float* kw, int64_t ld_kw,
-                                  const float* k_norm, const float* k_bias, float eps, const int32_t* pos, int rows, int heads,
-                                  float head_scale, KvFmt fmt, int64_t cs, const SdsaSeg* segs, int nseg, int64_t kv_off,
-                                  int64_t idx_off, uint8_t* q8, float* qw, void* stream);
-}
-
 namespace {
 using namespace basalt::models::mistral5;
 using kernel_test::bf16;
