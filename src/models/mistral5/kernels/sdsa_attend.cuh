@@ -146,6 +146,85 @@ __device__ __forceinline__ void store_raw_tile(const RawTile<F>& r, AttnSmem& sm
     }
 }
 
+// Four consecutive values of a q8_1 block across an aligned 8-lane sub-warp: bit-identical to native_quantize_q8_1.
+__device__ __forceinline__ void q8_1_store4_fm(float4 y, ::basalt::kernels::Q81Fm* q, size_t e0) {
+    namespace bk = ::basalt::kernels;
+    const unsigned m8 = 0xFFu << (threadIdx.x & 24);
+    float amax = bk::fm_max(bk::fm_max(bk::fm_abs(y.x), bk::fm_abs(y.y)), bk::fm_max(bk::fm_abs(y.z), bk::fm_abs(y.w)));
+    float s0 = y.x, s1 = y.y, s2 = y.z, s3 = y.w;
+#pragma unroll
+    for (int m = 4; m; m >>= 1) {
+        amax = bk::fm_max(amax, __shfl_xor_sync(m8, amax, m));
+        s0 = bk::fm_add(s0, __shfl_xor_sync(m8, s0, m));
+        s1 = bk::fm_add(s1, __shfl_xor_sync(m8, s1, m));
+        s2 = bk::fm_add(s2, __shfl_xor_sync(m8, s2, m));
+        s3 = bk::fm_add(s3, __shfl_xor_sync(m8, s3, m));
+    }
+    const float sum = bk::fm_add(bk::fm_add(s0, s2), bk::fm_add(s1, s3));
+    const float d = bk::q8_1_finite(bk::fm_div(amax, 127.0f));
+    bk::Q81Fm& b = q[e0 >> 5];
+    const size_t k = e0 & 31;
+    b.qs[k] = bk::q8_1_code_fm(y.x, d, amax);
+    b.qs[k + 1] = bk::q8_1_code_fm(y.y, d, amax);
+    b.qs[k + 2] = bk::q8_1_code_fm(y.z, d, amax);
+    b.qs[k + 3] = bk::q8_1_code_fm(y.w, d, amax);
+    if (k == 0) b.ds = bk::q8_1_ds(d, sum);
+}
+
+// LayerNorm of row r (identical reduction order to row_norm.cu) fused with q8_1 quantization.
+__device__ void layernorm_q8_1_stage(const float* __restrict__ x, const float* __restrict__ w,
+                                     const float* __restrict__ b, int n, float eps,
+                                     ::basalt::kernels::Q81Fm* __restrict__ out_q8, int r) {
+    constexpr int kLnThreads = 256, kLnMaxVec = 8;
+    __shared__ float red[kLnThreads / 32];
+    const int tid = (int) threadIdx.x, n4 = n >> 2;
+    const float4* xr = reinterpret_cast<const float4*>(x + (size_t) r * n);
+    float4 v[kLnMaxVec];
+    float s = 0.f;
+#pragma unroll
+    for (int c = 0; c < kLnMaxVec; ++c) {
+        const int i = tid + c * kLnThreads;
+        if (i < n4) { v[c] = xr[i]; s += (v[c].x + v[c].y) + (v[c].z + v[c].w); }
+    }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    if ((tid & 31) == 0) red[tid >> 5] = s;
+    __syncthreads();
+    float tot = 0.f;
+#pragma unroll
+    for (int i = 0; i < kLnThreads / 32; ++i) tot += red[i];
+    __syncthreads();
+    const float mean = tot / (float) n;
+    float q = 0.f;
+#pragma unroll
+    for (int c = 0; c < kLnMaxVec; ++c) {
+        if (tid + c * kLnThreads < n4) {
+            v[c].x -= mean, v[c].y -= mean, v[c].z -= mean, v[c].w -= mean;
+            q = fmaf(v[c].x, v[c].x, q); q = fmaf(v[c].y, v[c].y, q);
+            q = fmaf(v[c].z, v[c].z, q); q = fmaf(v[c].w, v[c].w, q);
+        }
+    }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) q += __shfl_xor_sync(0xffffffffu, q, o);
+    if ((tid & 31) == 0) red[tid >> 5] = q;
+    __syncthreads();
+    float qtot = 0.f;
+#pragma unroll
+    for (int i = 0; i < kLnThreads / 32; ++i) qtot += red[i];
+    const float inv = rsqrtf(qtot / (float) n + eps);
+    ::basalt::kernels::Q81Fm* oq = out_q8 + (size_t) r * (size_t) (n >> 5);
+#pragma unroll
+    for (int c = 0; c < kLnMaxVec; ++c) {
+        const int i = tid + c * kLnThreads;
+        if (i < n4) {
+            const float4 y =
+                make_float4(fmaf(v[c].x * inv, w[4 * i], b[4 * i]), fmaf(v[c].y * inv, w[4 * i + 1], b[4 * i + 1]),
+                            fmaf(v[c].z * inv, w[4 * i + 2], b[4 * i + 2]), fmaf(v[c].w * inv, w[4 * i + 3], b[4 * i + 3]));
+            q8_1_store4_fm(y, oq, (size_t) 4 * i);
+        }
+    }
+}
+
 // Warps 0-3 take dims 0-127 (scale group 0), 4-7 dims 128-255; K and V global gathers overlap with PV and QK^T MMAs.
 // WHOLE_ROW == false: chunk c of row r0 + blockIdx.y into parts/outs; WHOLE_ROW == true: all keys of row r0 + blockIdx.x
 // normalised directly into out.

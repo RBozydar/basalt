@@ -23,8 +23,9 @@ namespace basalt::models::mistral5 {
 
 constexpr int64_t kDefaultContext = 32768;
 constexpr int kMaxSecondCards = 5;   // --gpu-mode peer: the experts' blocks of layers on up to five cards beside the main one
-/// MTP drafts after an anchor at most (the pack's depth caps it).
-constexpr int kMaxDrafts = 3;
+/// Maximum autoregressive steps through the recurrent MTP block.
+constexpr int kMaxDrafts = 6;
+static_assert(kMaxDrafts + 1 <= kRows, "draft verification must fit the solo window");
 // a subset draft head's spare rows (spec::DraftCtx), of which a prompt may take kDraftCtxPromptRows; the target's picks
 // are given rows kDraftCtxMin at a time
 constexpr int64_t kDraftCtxRows = 512, kDraftCtxPromptRows = 384, kDraftCtxMin = 4;
@@ -161,6 +162,7 @@ private:
     bool sdsa(const std::string& b, core::LoadPlan& reads, int file, SdsaWeights& w, std::string& err);
     bool moe(const std::string& b, int layer, core::LoadPlan& reads, int file, MoeWeights& w, std::string& err);
     void* device_buf(uint64_t bytes);
+    void* dense_buf(uint64_t bytes);
     void free_vhead();
     bool draft_vocab(std::string& err);
     bool open_tier(const model::LoadRequest& req, const Sizing& sizing, core::LoadPlan& reads, std::string& err);
@@ -173,6 +175,8 @@ private:
     bool mtp_ = false;
     int drafts_ = 0;
     std::vector<void*> dev_;
+    uint8_t* dense_arena_ = nullptr;
+    uint64_t dense_arena_bytes_ = 0, dense_at_ = 0;
     uint16_t* embd_host_ = nullptr;
     uint16_t* embd_dev_ = nullptr;
     Mx8 head_;
@@ -238,6 +242,8 @@ std::string read_draft_ids(int n_vocab, std::vector<int32_t>& ids, std::string& 
 /// The device bytes the MTP head takes beside the weights: the draft head's rows, their map and the spare rows' staging
 /// (`ids` tokens in the list, 0 for the whole head, which takes no rows of its own) and the 2-bit copy of its rows.
 uint64_t draft_head_bytes(const Geometry& g, size_t ids);
+/// The immutable dense arena, with each tensor aligned to 256 bytes; missing names the first absent tensor.
+uint64_t dense_weight_bytes(const Pack& pack, bool mtp, std::string& missing);
 /// The dry run (--gpu-plan's memory section): the main card's start and, in gpu-mode peer, the experts' blocks on the others.
 void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
 

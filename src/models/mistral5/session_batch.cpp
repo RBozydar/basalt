@@ -54,6 +54,10 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
     for (int i = 0; i < v.n; ++i) {
         Session* s = static_cast<Session*>(v.ss[i]);
         const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
+        if (sg.rows > kRows) {
+            err = "a batch segment of " + std::to_string(sg.rows) + " rows (at most " + std::to_string(kRows) + ")";
+            return false;
+        }
         const int64_t keys = s->keys_of(sg.pos0 + sg.rows - 1);
         segs_.push_back({s, sg.row0, sg.rows, sg.pos0, keys});
         any_head_ = any_head_ || v.head[i] > 0;
@@ -124,7 +128,8 @@ void Session::stage_row_kv(int slot, bool mtp) {
                 dst[i] = SdsaSeg{sc.kv, sc.idx, segs_[(size_t) i].row0, segs_[(size_t) i].rows};
             }
         }
-        cudaMemcpyAsync(b.sseg, ss, (size_t) (L - 1) * bk::kWindowSegsMax * sizeof(SdsaSeg), cudaMemcpyHostToDevice, stream_);
+        const size_t entries = (size_t) (L - 2) * bk::kWindowSegsMax + nseg;
+        cudaMemcpyAsync(b.sseg, ss, entries * sizeof(SdsaSeg), cudaMemcpyHostToDevice, stream_);
     }
     GdpSeg* gs = b.gseg_h + (size_t) slot * bk::kWindowSegsMax;
     for (int i = 0; i < nseg; ++i) {

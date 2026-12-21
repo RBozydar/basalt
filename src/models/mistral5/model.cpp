@@ -223,13 +223,21 @@ void* Mistral5Model::device_buf(uint64_t bytes) {
     return p;
 }
 
+void* Mistral5Model::dense_buf(uint64_t bytes) {
+    const uint64_t aligned = (bytes + 255) & ~uint64_t(255);
+    if (aligned > dense_arena_bytes_ - dense_at_) return nullptr;
+    void* p = dense_arena_ + dense_at_;
+    dense_at_ += aligned;
+    return p;
+}
+
 float* Mistral5Model::small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err) {
     const TensorRef* t = pack_.find(name);
     if (!t || t->type != kTypeF32 || t->bytes != floats * 4) {
         err = name + (t ? " is not F32 of " + std::to_string(floats) + " values" : " is missing");
         return nullptr;
     }
-    void* p = device_buf(t->bytes);
+    void* p = dense_buf(t->bytes);
     if (!p) {
         err = "out of device memory loading " + name;
         return nullptr;
@@ -251,7 +259,7 @@ bool Mistral5Model::mx8(const std::string& name, int64_t rows, int64_t K, core::
         err = name + (t ? " is not MXFP8 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
         return false;
     }
-    void* p = device_buf(t->bytes);
+    void* p = dense_buf(t->bytes);
     if (!p) {
         err = "out of device memory loading " + name;
         return false;
@@ -264,7 +272,6 @@ bool Mistral5Model::mx8(const std::string& name, int64_t rows, int64_t K, core::
     it.device = device_;
     reads.add(it);
     m = {static_cast<const uint8_t*>(p), rows, K};
-    weight_bytes_ += t->bytes;
     return true;
 }
 
@@ -275,7 +282,7 @@ bool Mistral5Model::bf16(const std::string& name, int64_t rows, int64_t K, core:
         err = name + (t ? " is not BF16 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
         return false;
     }
-    void* p = device_buf(t->bytes);
+    void* p = dense_buf(t->bytes);
     if (!p) {
         err = "out of device memory loading " + name;
         return false;
@@ -288,7 +295,6 @@ bool Mistral5Model::bf16(const std::string& name, int64_t rows, int64_t K, core:
     it.device = device_;
     reads.add(it);
     m = {static_cast<const uint16_t*>(p), rows, K};
-    weight_bytes_ += t->bytes;
     return true;
 }
 
@@ -375,6 +381,11 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         embd_dev_ = static_cast<uint16_t*>(embd.dev);
         reads.add(it);
     }
+    dense_arena_bytes_ = dense_weight_bytes(pack_, g.mtp_layers > 0 && req.spec >= 2, err);
+    if (!err.empty()) return fail(err + " is missing");
+    dense_arena_ = static_cast<uint8_t*>(device_buf(dense_arena_bytes_));
+    if (!dense_arena_) return fail("out of device memory for the dense weight arena");
+    weight_bytes_ = core::cuda_malloc_bytes(dense_arena_bytes_);
     if (!mx8("output", V, E, reads, file, head_, err) || !(output_norm_ = small("output_norm", (uint64_t) E, reads, file, err)) ||
         !(readout_ = small("readout", kStreams, reads, file, err)))
         return fail(err);
@@ -424,7 +435,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
             !moe(b, g.n_moe, reads, file, m.moe, err))
             return fail(err);
         mtp_ = true;
-        drafts_ = std::min({req.spec - 1, g.mtp_depth, kMaxDrafts});
+        drafts_ = std::min(req.spec - 1, kMaxDrafts);
         if (!draft_vocab(err)) return fail(err);
         // the drafts pick from the draft head through a 2-bit copy of its rows: the rows near the copy's best scored exactly
         const int64_t dv = dmap_ ? dhead_.rows : V;
@@ -434,6 +445,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         basalt::log::info("basalt mistral5", "draft head: a 2-bit copy of its %lld rows, %.0f MiB", (long long) dv,
                           (double) basalt::kernels::mx_screen_bytes((int) E, dv) / (1 << 20));
     }
+    if (dense_at_ != dense_arena_bytes_) return fail("dense weight arena layout disagrees with the load plan");
     for (const ExpertLayer& el : pack_.experts)
         if (el.blob_bytes != (uint64_t) g.n_ff_exp * (g.n_latent / 32) * 17 + (uint64_t) g.n_latent * (g.n_ff_exp / 32) * 17)
             return fail("experts.layout: a blob is not an MXFP4 [up | down] expert of the geometry");

@@ -58,14 +58,14 @@ inline std::vector<int> batch_shares(const std::vector<std::vector<double>>& joi
 /// costs about the same), at least kSpecMin and at most kSpecMax of them (as many as it has). After ingine-batch's
 /// batch_engine.cpp (Apache-2.0).
 constexpr double kConfident = 0.5;
-constexpr int kSpecMin = 2, kSpecMax = 4;
+constexpr int kSpecMin = 2, kSpecMax = 6;
 
 /// The rows of each slot's window by that rule (joint[i][k]: the chance slot i's drafts 0..k are all kept; `slots` the
 /// batch slots there are), within `cap`: past it the least likely drafts beyond each slot's first kSpecMin come off first,
 /// then a row at a time from the slot with most, the later slot on a tie, down to one each. With more slots than rows
 /// each may take the cap.
 inline std::vector<int> batch_confident_shares(const std::vector<std::vector<double>>& joint, int slots, int cap,
-                                               int active_slots = 0) {
+                                               int active_slots = 0, int max_drafts = 4) {
     const size_t n = joint.size();
     if (n == 0) return {};
     if ((int) n > cap) return std::vector<int>(n, cap);
@@ -75,7 +75,7 @@ inline std::vector<int> batch_confident_shares(const std::vector<std::vector<dou
     int total = 0;
     for (size_t i = 0; i < n; ++i) {
         int k = 0;
-        while (k < kSpecMax && k < (int) joint[i].size() && (joint[i][(size_t) k] > theta || k < kSpecMin)) ++k;
+        while (k < std::min(kSpecMax, max_drafts) && k < (int) joint[i].size() && (joint[i][(size_t) k] > theta || k < kSpecMin)) ++k;
         rows[i] = 1 + k;
         total += rows[i];
     }

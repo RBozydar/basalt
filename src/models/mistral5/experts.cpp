@@ -145,6 +145,7 @@ struct TierExperts::Impl {
                     j = nj++;
                     jobs[(size_t) j] = cpu::ExpertJobMulti{};
                     jobs[(size_t) j].blob = blob[base + e];
+                    jobs[(size_t) j].down_shadow = tier->down_shadow(layer, e, blob[base + e]);
                 }
                 cpu::ExpertJobMulti& job = jobs[(size_t) j];
                 job.nact[job.nt] = acts + (size_t) r * cpu::kNativeActBytes;
@@ -350,6 +351,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     std::unique_ptr<TierExperts> out(new TierExperts());
     Impl& p = *out->impl_;
     p.tier = &tier;
+    tier.enable_down_shadow();
     p.n_layers = n_layers;
     p.n_expert = g.n_expert;
     p.k = g.n_used;

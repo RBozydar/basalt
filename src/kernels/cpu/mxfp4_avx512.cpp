@@ -38,6 +38,25 @@ struct E8M0HalfLut {
 };
 constexpr E8M0HalfLut kE8m0Lut{};
 
+constexpr uint32_t half_scale_bits(uint32_t e) {
+    return e < 2 ? (0x00200000u << e) : ((e - 1u) << 23);
+}
+static_assert([] {
+    for (uint32_t e = 0; e < 256; ++e)
+        if (half_scale_bits(e) != std::bit_cast<uint32_t>(kE8m0Lut.v[e])) return false;
+    return true;
+}());
+
+inline __m512 decode_half_scales(const uint8_t* p) {
+    const __m512i e = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*) p));
+    __m512i bits = _mm512_slli_epi32(_mm512_sub_epi32(e, _mm512_set1_epi32(1)), 23);
+    bits = _mm512_mask_mov_epi32(bits, _mm512_cmpeq_epi32_mask(e, _mm512_setzero_si512()),
+                               _mm512_set1_epi32(0x00200000));
+    bits = _mm512_mask_mov_epi32(bits, _mm512_cmpeq_epi32_mask(e, _mm512_set1_epi32(1)),
+                               _mm512_set1_epi32(0x00400000));
+    return _mm512_castsi512_ps(bits);
+}
+
 // kvalues_mxfp4 + 12 in [0..24], repeated across all four 128-bit lanes for 512-bit vpshufb.
 alignas(64) constexpr uint8_t kValuesU8[64] = {
     12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0,
@@ -429,14 +448,15 @@ void down_rows_exec(const uint8_t* w0, size_t row_bytes, int npairs, const Spars
 }
 
 template <int NT>
-void down_rows(const uint8_t* w0, size_t row_bytes, int n, const void* const* act, float* const* out, int r0, int r1) {
+void down_rows(const uint8_t* w0, size_t row_bytes, int n, const void* const* act, float* const* out, int r0, int r1, bool allow_sparse) {
     const block_q8_0* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_0*) act[t];
     const int npairs = n / (2 * QK_MXFP4);
     TokPair512* tb = tok_buf();
     float* db = tok_scales();
     SparsePlan plan;
-    prep_tokens_sparse<NT>(y, npairs, tb, db, plan);
+    if (allow_sparse) prep_tokens_sparse<NT>(y, npairs, tb, db, plan);
+    else { plan.dense = true; prep_tokens<NT>(y, npairs, tb, db); }
     if (plan.dense) {
         down_rows_exec<NT, false>(w0, row_bytes, npairs, plan, tb, db, out, r0, r1);
     } else if (plan.n_even == 0 && plan.n_odd == 0) {
@@ -499,22 +519,148 @@ void mxfp4_512_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n,
 }
 
 void mxfp4_512_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
-                         int r0, int r1) {
+                         int r0, int r1, bool allow_sparse) {
     if (nt <= 0 || r0 >= r1) return;
     for (int t0 = 0; t0 < nt; t0 += kMaxT) {
         const int k = nt - t0 < kMaxT ? nt - t0 : kMaxT;
         const void* const* a = act + t0;
         float* const* o = out + t0;
         switch (k) {
-            case 1: down_rows<1>(w, row_bytes, n, a, o, r0, r1); break;
-            case 2: down_rows<2>(w, row_bytes, n, a, o, r0, r1); break;
-            case 3: down_rows<3>(w, row_bytes, n, a, o, r0, r1); break;
-            case 4: down_rows<4>(w, row_bytes, n, a, o, r0, r1); break;
-            case 5: down_rows<5>(w, row_bytes, n, a, o, r0, r1); break;
-            case 6: down_rows<6>(w, row_bytes, n, a, o, r0, r1); break;
-            case 7: down_rows<7>(w, row_bytes, n, a, o, r0, r1); break;
-            default: down_rows<8>(w, row_bytes, n, a, o, r0, r1); break;
+            case 1: down_rows<1>(w, row_bytes, n, a, o, r0, r1, allow_sparse); break;
+            case 2: down_rows<2>(w, row_bytes, n, a, o, r0, r1, allow_sparse); break;
+            case 3: down_rows<3>(w, row_bytes, n, a, o, r0, r1, allow_sparse); break;
+            case 4: down_rows<4>(w, row_bytes, n, a, o, r0, r1, allow_sparse); break;
+            case 5: down_rows<5>(w, row_bytes, n, a, o, r0, r1, allow_sparse); break;
+            case 6: down_rows<6>(w, row_bytes, n, a, o, r0, r1, allow_sparse); break;
+            case 7: down_rows<7>(w, row_bytes, n, a, o, r0, r1, allow_sparse); break;
+            default: down_rows<8>(w, row_bytes, n, a, o, r0, r1, allow_sparse); break;
         }
+    }
+}
+
+void mxfp4_512_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
+                          float* const* out, int r0, int r1) {
+    mxfp4_512_down_rows(w, row_bytes, n, act, nt, out, r0, r1, true);
+}
+
+void mxfp4_512_down_colmajor(const uint8_t* canonical, const void* shadow, int n_out, int n,
+                            const void* const* act, int nt, float* const* out, int r0, int r1) {
+    const size_t row_bytes = (size_t) (n / 32) * 17;
+    auto fallback = [&] { mxfp4_512_down_rows(canonical, row_bytes, n, act, nt, out, r0, r1); };
+    if (!shadow || nt < 1 || nt > kMaxT || n <= 0 || n > kMaxN || n % 64 || n_out % 128 || r0 % 128 || r1 % 128) {
+        fallback(); return;
+    }
+    uint32_t mask_t[kMaxT][kMaxN / 32];
+    uint16_t nz_all[kMaxT][kMaxN];
+    int count[kMaxT]{};
+    int nnz = 0;
+    for (int b = 0; b < n / 32; ++b) {
+        uint32_t active = 0;
+        for (int t = 0; t < nt; ++t) {
+            const auto& y = ((const block_q8_0*) act[t])[b];
+            if (y.d == 0x8000u || !std::isfinite(h2f(y.d))) { fallback(); return; }
+            mask_t[t][b] = y.d == 0 ? 0 : _mm256_cmpneq_epi8_mask(
+                _mm256_loadu_si256((const __m256i*) y.qs), _mm256_setzero_si256());
+            for (uint32_t m = mask_t[t][b]; m; m &= m - 1)
+                nz_all[t][count[t]++] = (uint16_t) (b * 32 + std::countr_zero(m));
+            active |= mask_t[t][b];
+        }
+        nnz += std::popcount(active);
+    }
+    if (nnz > (int) (0.55f * n)) { fallback(); return; }
+    const auto* scales = (const uint8_t*) shadow;
+    const auto* columns = scales + (size_t) n_out * (n / 32);
+    const __m512 lut = _mm512_setr_ps(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+    // Keep the eight VNNI lanes and both block parities until the canonical hsum8 fold.
+    for (int rb = r0 / 128; rb < r1 / 128; ++rb)
+        for (int t = 0; t < nt; ++t) {
+            alignas(64) float even_acc[8][128]{}, odd_acc[8][128]{};
+            int idx = 0;
+            const auto* y = (const block_q8_0*) act[t];
+            for (int b = 0; b < n / 32; ++b) {
+                uint32_t m = mask_t[t][b];
+                if (!m || y[b].d == 0) continue;
+                __m512 fac[8];
+                const auto* sp = scales + ((size_t) rb * (n / 32) + b) * 128;
+                for (int r = 0; r < 8; ++r) {
+                    fac[r] = _mm512_mul_ps(_mm512_set1_ps(h2f(y[b].d)), decode_half_scales(sp + r * 16));
+                    // A nonfinite factor makes even empty canonical lanes significant (infinity times zero).
+                    if (_mm512_cmp_ps_mask(_mm512_abs_ps(fac[r]), _mm512_set1_ps(INFINITY), _CMP_NLT_UQ)) {
+                        fallback(); return;
+                    }
+                }
+                while (m) {
+                    const int L = std::countr_zero(m) >> 2;
+                    uint32_t mL = (m >> (4 * L)) & 15u;
+                    m &= ~(15u << (4 * L));
+                    __m512 partial[8];
+                    for (auto& p : partial) p = _mm512_setzero_ps();
+                    while (mL) {
+                        const int j = 4 * L + std::countr_zero(mL);
+                        mL &= mL - 1;
+                        if (idx + 8 < count[t]) _mm_prefetch((const char*)
+                            (columns + ((size_t) rb * n + nz_all[t][idx + 8]) * 64), _MM_HINT_NTA);
+                        ++idx;
+                        const auto* cp = columns + ((size_t) rb * n + b * 32 + j) * 64;
+                        const __m512 yv = _mm512_set1_ps((float) y[b].qs[j]);
+                        auto tile = [&](auto tag) {
+                            constexpr int R = decltype(tag)::value;
+                            const __m512i q = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*) (cp + R * 16)));
+                            const __m512i lo = _mm512_and_si512(q, _mm512_set1_epi32(15));
+                            const __m512i hi = _mm512_srli_epi32(q, 4);
+                            partial[R] = _mm512_fmadd_ps(yv, _mm512_permutexvar_ps(lo, lut), partial[R]);
+                            partial[R + 4] = _mm512_fmadd_ps(yv, _mm512_permutexvar_ps(hi, lut), partial[R + 4]);
+                        };
+                        tile(std::integral_constant<int, 0>{}); tile(std::integral_constant<int, 1>{});
+                        tile(std::integral_constant<int, 2>{}); tile(std::integral_constant<int, 3>{});
+                    }
+                    float* acc = b & 1 ? odd_acc[L] : even_acc[L];
+                    for (int r = 0; r < 8; ++r)
+                        _mm512_store_ps(acc + r * 16, _mm512_fmadd_ps(fac[r], partial[r], _mm512_load_ps(acc + r * 16)));
+                }
+            }
+            for (int tile = 0; tile < 8; ++tile) {
+                __m512 v[8];
+                for (int l = 0; l < 8; ++l) v[l] = _mm512_add_ps(_mm512_load_ps(even_acc[l] + tile * 16),
+                                                              _mm512_load_ps(odd_acc[l] + tile * 16));
+                const __m512 a = _mm512_add_ps(_mm512_add_ps(v[0], v[4]), _mm512_add_ps(v[2], v[6]));
+                const __m512 b = _mm512_add_ps(_mm512_add_ps(v[1], v[5]), _mm512_add_ps(v[3], v[7]));
+                _mm512_storeu_ps(out[t] + rb * 128 + tile * 16, _mm512_add_ps(a, b));
+            }
+        }
+}
+
+void relu2_cap_avx512(float* h, int n, float cap) {
+    int i = 0;
+    if (std::isfinite(cap) && cap > 0.f) {
+        const __m512d one = _mm512_set1_pd(1.0);
+        for (; i + 8 <= n; i += 8) {
+            const __m256 x = _mm256_loadu_ps(h + i);
+            // Evaluate tanh(z/16) in double, then four applications of tanh(2z).
+            const __m256 zf = _mm256_min_ps(_mm256_div_ps(_mm256_max_ps(_mm256_setzero_ps(), x),
+                                                       _mm256_set1_ps(cap)), _mm256_set1_ps(10.f));
+            const __m512d z = _mm512_mul_pd(_mm512_cvtps_pd(zf), _mm512_set1_pd(0.0625));
+            const __m512d z2 = _mm512_mul_pd(z, z);
+            __m512d p = _mm512_fmadd_pd(z2, one, _mm512_set1_pd(378.0));
+            p = _mm512_fmadd_pd(z2, p, _mm512_set1_pd(17325.0));
+            p = _mm512_fmadd_pd(z2, p, _mm512_set1_pd(135135.0));
+            __m512d q = _mm512_fmadd_pd(z2, _mm512_set1_pd(28.0), _mm512_set1_pd(3150.0));
+            q = _mm512_fmadd_pd(z2, q, _mm512_set1_pd(62370.0));
+            q = _mm512_fmadd_pd(z2, q, _mm512_set1_pd(135135.0));
+            __m512d v = _mm512_div_pd(_mm512_mul_pd(z, p), q);
+            for (int j = 0; j < 4; ++j)
+                v = _mm512_div_pd(_mm512_add_pd(v, v), _mm512_fmadd_pd(v, v, one));
+            const __m256 u = _mm256_mul_ps(_mm512_cvtpd_ps(v), _mm256_set1_ps(cap));
+            _mm256_storeu_ps(h + i, _mm256_mul_ps(u, u));
+            const __mmask8 nan = _mm256_cmp_ps_mask(x, x, _CMP_UNORD_Q);
+            _mm256_mask_storeu_ps(h + i, nan, x);
+        }
+    }
+    for (; i < n; ++i) {
+        const float x = h[i];
+        const float v = !std::isfinite(cap) ? cap * std::tanh(x / cap) :
+                        x <= 0.f ? 0.f : x >= 10.f * cap ? cap : cap * std::tanh(x / cap);
+        h[i] = v * v;
     }
 }
 

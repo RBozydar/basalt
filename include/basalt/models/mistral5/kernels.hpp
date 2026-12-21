@@ -55,6 +55,10 @@ void stream_step(float* streams, const float* update, const float* update2, cons
 void relu2(const float* x, float* y, int64_t n, float cap, void* stream);
 /// relu2 and the q8_1 codes of y in `yq` (the bits of basalt::kernels::native_quantize_q8_1 of y); n a multiple of 32.
 void relu2_q8_1(const float* x, float* y, void* yq, int64_t n, float cap, void* stream);
+/// layernorm_rows of x [rows][width] (w, b, eps) directly to q8_1 blocks in out_q8 (bit-identical to
+/// basalt::kernels::layernorm_rows followed by basalt::kernels::native_quantize_q8_1); width a multiple of 32, at most 8192.
+void layernorm_q8_1(const float* x, const float* w, const float* b, int rows, int width, float eps, void* out_q8,
+                    void* stream);
 /// out[r] = rms(sum_j w[r][j] e[r * k + j]) * norm (j in slot order): the routed experts' latent sum through its norm.
 void latent_combine(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps, float* out,
                     void* stream);
@@ -308,6 +312,12 @@ void idx_topk_segs(const float* scores, int64_t ld, const int32_t* pos, int rows
                    int32_t* sel, void* scratch, const SdsaSeg* segs, int nseg, void* stream, int score_row0 = 0);
 /// Bytes of scratch for idx_topk with at most `rows` rows and `max_keys` keys: the candidates of a long row split over blocks.
 size_t idx_topk_scratch_bytes(int rows, int top_k, int64_t max_keys);
+/// Score and select top_k keys in grouped 8,192-key slices: bitwise identical to idx_scores_e4m3 followed by idx_topk,
+/// using up to `score_cap` floats in `scores` (at least `rows * 8192`, capped for L2 residency) and `scratch` of at least
+/// idx_topk_scratch_bytes(rows, top_k, max_keys) bytes. Requires top_k <= 8192 and max_keys <= 128 * 8192.
+void idx_scores_topk_e4m3(const uint8_t* q8, const float* qw, const int32_t* pos, int rows, int heads, int top_k,
+                          const SdsaCache& c, int64_t max_keys, float* scores, int64_t score_cap, int32_t* sel,
+                          void* scratch, void* stream);
 /// Bytes of attention scratch for `rows` rows attending to at most top_k of at most `max_keys` keys.
 size_t attn_scratch_bytes(int rows, int heads, int top_k, int64_t max_keys);
 /// Each row's attention over its keys (sel's top_k when pos[r] + 1 > top_k, else 0..pos[r]): q [rows][heads][256] at

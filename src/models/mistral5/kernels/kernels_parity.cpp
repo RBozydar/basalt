@@ -237,6 +237,15 @@ void test_gdp() {
     expect(host(d_o1, oref.size()) == out, "gdp_scan row by row is bitwise the call");
     expect(host(d_S1, S.size()) == host(d_S, S.size()), "gdp_scan state row by row is bitwise the call");
 
+    // Alternate the multi-row launch and its single-row tail on the same state.
+    cudaMemcpy(d_S1, S0.data(), S0.size() * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemset(d_o1, 0, oref.size() * sizeof(float));
+    for (int r = 0; r < R; r += 4)
+        gdp_scan(d_conv + (size_t) r * C, d_ab + (size_t) r * ABW, ABW, d_S1, d_S1, std::min(R - r, 4), s,
+                 d_o1 + (size_t) r * H * kGdpV, nullptr);
+    expect(host(d_o1, oref.size()) == out, "gdp_scan four-row windows and tail match the full scan");
+    expect(host(d_S1, S.size()) == host(d_S, S.size()), "gdp_scan four-row windows and tail preserve state");
+
     {   // the prompt scan: the inner products of gdp_gram and one reduction a row, the same recurrence (the sums associate differently)
         const int LW = ABW + H * s.rec_n();
         float* d_abw = zeros<float>((size_t) R * LW);
@@ -783,6 +792,40 @@ void test_head_screen() {
 }
 
 
+void test_layernorm_q8_1() {
+    cudaStream_t st = nullptr;
+    cudaStreamCreate(&st);
+    for (const int width : {128, 288, 3072}) {
+        constexpr int kMaxR = 16;
+        auto x = rnd((size_t) kMaxR * width, -3.f, 3.f, 511 + (unsigned) width);
+        auto w = rnd((size_t) width, 0.5f, 1.5f, 512 + (unsigned) width);
+        auto b = rnd((size_t) width, -0.5f, 0.5f, 513 + (unsigned) width);
+        float *d_x = dev(x), *d_w = dev(w), *d_b = dev(b), *d_ln = zeros<float>((size_t) kMaxR * width);
+        const size_t nb_max = basalt::kernels::native_q8_1_bytes(width, kMaxR);
+        uint8_t *d_got = zeros<uint8_t>(nb_max), *d_ref = zeros<uint8_t>(nb_max);
+        std::vector<uint8_t> h16;
+        for (const int rows : {16, 4, 1}) {
+            const size_t nb = basalt::kernels::native_q8_1_bytes(width, rows);
+            cudaMemsetAsync(d_got, 0, nb, st);
+            cudaMemsetAsync(d_ref, 0, nb, st);
+            basalt::kernels::layernorm_rows(d_x, d_w, d_b, rows, width, 1e-6f, d_ln, st);
+            basalt::kernels::native_quantize_q8_1(d_ln, d_ref, width, rows, st);
+            layernorm_q8_1(d_x, d_w, d_b, rows, width, 1e-6f, d_got, st);
+            cudaStreamSynchronize(st);
+            const auto got = host(d_got, nb), ref = host(d_ref, nb);
+            char msg[128];
+            std::snprintf(msg, sizeof(msg), "layernorm_q8_1 width=%d rows=%d bit-exact vs layernorm_rows+quant", width, rows);
+            expect(got == ref, msg);
+            if (rows == 16) h16 = got;
+            else if (rows == 1) {
+                expect(std::equal(got.begin(), got.end(), h16.begin()), "layernorm_q8_1 row 0 alone matches rows=16");
+            }
+        }
+        for (void* p : {(void*) d_x, (void*) d_w, (void*) d_b, (void*) d_ln, (void*) d_got, (void*) d_ref}) cudaFree(p);
+    }
+    cudaStreamDestroy(st);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -796,6 +839,7 @@ int main(int argc, char** argv) {
     }
     try {
         test_residual(expect);
+        test_layernorm_q8_1();
         expect(test_latent_combine(), "latent_combine: weighted rows, normalization and offset");
         expect(test_moe_ring(), "moe_ring host visibility, masks and abort");
         test_gdp();

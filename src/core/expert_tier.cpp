@@ -40,6 +40,7 @@ namespace basalt::core {
 ExpertTier::ExpertTier(ExpertTierSpec spec) : s_(std::move(spec)) {}
 
 ExpertTier::~ExpertTier() {
+    stop_down_shadow();
     std::string read_err;
     await_reads(read_err);   // the reads write into the RAM tier freed below
     if (file_.data() != nullptr) platform::ram_guard_reclaim_view(nullptr, 0);   // before the view is unmapped

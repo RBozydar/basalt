@@ -1,7 +1,154 @@
 #include "native_expert_parity.hpp"
 #include "basalt/kernels/cpu/mxfp4_neon.hpp"
+#include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 
 namespace native_expert_parity_test {
+
+static int check_down_shadow() {
+    if constexpr (!basalt::platform::kX86) return 0;
+    else {
+        if (!cpu::cpu_avx512_ok()) return 0;
+        int failures = 0;
+        std::mt19937 rng(17031);
+        for (int rows : {128, 768}) {
+            const int n = rows == 128 ? 64 : 4096, nb = n / 32;
+            const size_t rb = (size_t) nb * 17;
+            std::vector<uint8_t> w(rows * rb), shadow(w.size());
+            for (auto& v : w) v = (uint8_t) rng();
+            for (int r = 0; r < rows; ++r)
+                for (int b = 0; b < nb; ++b) w[r * rb + b * 17] = (uint8_t) (112 + rng() % 24);
+            const auto original = w;
+            cpu::mxfp4_repack_down_colmajor(w.data(), shadow.data(), rows, n);
+            // Read every field back through the format definition, including the low/high nibble pairing.
+            for (int r = 0; r < rows; ++r)
+                for (int b = 0; b < nb; ++b) {
+                    const size_t s = ((size_t) (r / 128) * nb + b) * 128 + r % 128;
+                    failures += shadow[s] != w[r * rb + b * 17];
+                    for (int j = 0; j < 32; ++j) {
+                        const size_t c = (size_t) rows * nb + ((size_t) (r / 128) * n + b * 32 + j) * 64 + r % 64;
+                        const int got = (shadow[c] >> (r % 128 < 64 ? 0 : 4)) & 15;
+                        const int ref = (w[r * rb + b * 17 + 1 + j % 16] >> (j < 16 ? 0 : 4)) & 15;
+                        failures += got != ref;
+                    }
+                }
+            for (int nt : {1, 2, 3, 4, 8}) for (int sparse : {0, 50, 75, 80, 85, 100}) {
+                std::vector<std::vector<uint8_t>> q(nt, std::vector<uint8_t>((size_t) nb * 34));
+                std::vector<float> a(nt * rows), b(a.size()), single(rows), x(n), wd(n), xd(n);
+                const void* ap[8]; float *op[8], *bp[8];
+                for (int t = 0; t < nt; ++t) {
+                    for (int k = 0; k < n; ++k) x[k] = (int) (rng() % 255) - 127.f;
+                    cpu::quantize_q8_0_avx512(x.data(), q[t].data(), n);
+                    // Common zeros exercise the shadow even at NT=8. Other blocks are completely zero.
+                    for (int k = 0; k < n; ++k)
+                        if ((k * 73 % 100) < sparse) q[t][(k / 32) * 34 + 2 + k % 32] = 0;
+                    if (sparse == 100) std::fill(q[t].begin(), q[t].end(), 0);
+                    if (sparse == 85) { q[t][0] = 0; q[t][1] = 0x80; }   // negative-zero fallback
+                    ap[t] = q[t].data(); op[t] = a.data() + t * rows; bp[t] = b.data() + t * rows;
+                }
+                cpu::mxfp4_512_down_rows(w.data(), rb, n, ap, nt, op, 0, rows);
+                cpu::mxfp4_512_down_rows(w.data(), rb, n, ap, nt, bp, 0, rows, false);
+                failures += std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) != 0;
+                // Disjoint 128-row pool chunks must equal the whole projection.
+                for (int r = 0; r < rows; r += 128)
+                    cpu::mxfp4_512_down_colmajor(w.data(), shadow.data(), rows, n, ap, nt, bp, r, r + 128);
+                bool ok = maxabs(a, b) == 0.0 && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+                for (int t = 0; t < nt; ++t) {
+                    float* sp[] = {single.data()};
+                    cpu::mxfp4_512_down_colmajor(w.data(), shadow.data(), rows, n, ap + t, 1, sp, 0, rows);
+                    ok &= std::memcmp(sp[0], bp[t], rows * sizeof(float)) == 0;
+                }
+                // Independent double reference on the quantized activation, sampled output rows.
+                double ref_abs = 0, ref_rel = 0;
+                ggml_get_type_traits(GGML_TYPE_Q8_0)->to_float(ap[0], xd.data(), n);
+                for (int r = 0; r < 8; ++r) {
+                    ggml_get_type_traits(GGML_TYPE_MXFP4)->to_float(w.data() + r * rb, wd.data(), n);
+                    double sum = 0;
+                    double magnitude = 0;
+                    for (int k = 0; k < n; ++k) {
+                        const double product = (double) wd[k] * xd[k];
+                        sum += product;
+                        magnitude += std::fabs(product);
+                    }
+                    failures += std::fabs(sum - b[r]) > 1e-5 * magnitude;
+                    ref_abs = (std::max)(ref_abs, std::fabs(sum - b[r]));
+                    ref_rel = (std::max)(ref_rel, std::fabs(sum - b[r]) / (std::fabs(sum) + 1e-30));
+                }
+                std::printf("mxfp4 shadow %dx%d nt=%d zero=%d%%: max_abs %.3g bitwise=%s double abs=%.3g rel=%.3g\n",
+                            rows, n, nt, sparse, maxabs(a, b), ok ? "ok" : "FAIL", ref_abs, ref_rel);
+                failures += !ok;
+                if (rows == 768 && sparse == 80 && nt == 1) {
+                    double us[2];
+                    for (int mode = 0; mode < 2; ++mode) {
+                        for (int warm = 0; warm < 4; ++warm) {
+                            if (mode) cpu::mxfp4_512_down_colmajor(w.data(), shadow.data(), rows, n, ap, nt, bp, 0, rows);
+                            else cpu::mxfp4_512_down_rows(w.data(), rb, n, ap, nt, op, 0, rows);
+                        }
+                        const auto start = std::chrono::steady_clock::now();
+                        for (int it = 0; it < 20; ++it) {
+                            if (mode) cpu::mxfp4_512_down_colmajor(w.data(), shadow.data(), rows, n, ap, nt, bp, 0, rows);
+                            else cpu::mxfp4_512_down_rows(w.data(), rb, n, ap, nt, op, 0, rows);
+                        }
+                        us[mode] = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count() / 20;
+                    }
+                    std::printf("mxfp4 down 80%% zeros warm-cache bench: canonical %.2f us %.2f GB/s; shadow %.2f us %.2f effective GB/s\n",
+                                us[0], w.size() / (us[0] * 1e3), us[1], w.size() / (us[1] * 1e3));
+                    constexpr int experts = 64, trials = 4;
+                    std::vector<uint8_t> cold_w(experts * w.size()), cold_shadow(cold_w.size());
+                    for (int e = 0; e < experts; ++e) {
+                        auto* cw = cold_w.data() + e * w.size();
+                        std::memcpy(cw, w.data(), w.size());
+                        cw[1] = (uint8_t) e;
+                        cpu::mxfp4_repack_down_colmajor(cw, cold_shadow.data() + e * w.size(), rows, n);
+                    }
+                    // Sparse columns alone fit in LLC: evict before every timed sweep, outside the measurement.
+                    std::vector<uint8_t> eviction(160 * 1024 * 1024, 1);
+                    const volatile uint8_t* flush = eviction.data();
+                    uint64_t checksum = 0;
+                    double cold_us[2]{};
+                    for (int trial = 0; trial < trials; ++trial) for (int order = 0; order < 2; ++order) {
+                        const int mode = order ^ (trial & 1);
+                        for (size_t i = 0; i < eviction.size(); i += 64) checksum += flush[i];
+                        const auto start = std::chrono::steady_clock::now();
+                        for (int e = 0; e < experts; ++e) {
+                            const auto* cw = cold_w.data() + e * w.size();
+                            if (mode) cpu::mxfp4_512_down_colmajor(cw, cold_shadow.data() + e * w.size(),
+                                                                 rows, n, ap, nt, bp, 0, rows);
+                            else cpu::mxfp4_512_down_rows(cw, rb, n, ap, nt, op, 0, rows);
+                        }
+                        cold_us[mode] += std::chrono::duration<double, std::micro>(
+                            std::chrono::steady_clock::now() - start).count() / (experts * trials);
+                    }
+                    std::printf("mxfp4 down 80%% zeros cold-DRAM bench (%d experts, %.1f MiB/layout, eviction 160 MiB, checksum %llu): "
+                                "canonical %.2f us %.2f GB/s; shadow %.2f us %.2f effective GB/s\n", experts,
+                                cold_w.size() / 1048576.0, (unsigned long long) checksum, cold_us[0],
+                                w.size() / (cold_us[0] * 1e3), cold_us[1], w.size() / (cold_us[1] * 1e3));
+                }
+            }
+            failures += w != original;
+        }
+        for (float cap : {0.5f, 1.f, 4.f}) {
+            std::vector<float> h(32003), ref(h.size());
+            for (size_t i = 0; i < h.size(); ++i) {
+                h[i] = cap * ((float) i / 2000.f - 2.f);
+                const float v = h[i] <= 0.f ? 0.f : h[i] >= 10.f * cap ? cap : cap * std::tanh(h[i] / cap);
+                ref[i] = v * v;
+            }
+            const auto input = h;
+            cpu::relu2_cap_avx512(h.data(), (int) h.size(), cap);
+            double error = maxabs(h, ref);
+            for (size_t i = 0; i < h.size(); ++i) {
+                failures += input[i] <= 0.f && h[i] != 0.f;
+                failures += input[i] >= 10.f * cap && h[i] != cap * cap;
+            }
+            // The squared output scales by cap^2; measure the activation's normalized accuracy too.
+            const double tolerance = 1e-6 * (std::max)(1.f, cap * cap);
+            failures += error >= tolerance;
+            std::printf("relu2 cap=%g max_abs=%g normalized=%g %s\n", cap, error, error / (cap * cap),
+                        error < tolerance ? "ok" : "FAIL");
+        }
+        return failures;
+    }
+}
 
 // The Q8_0 token embedding at the model's geometry (2560 x 248,320) in mapped host memory with its first
 // NativeEmbed::kHotRows rows also in VRAM: iq_embed_rows with the hot copy against the same gather without it and
@@ -128,7 +275,7 @@ int check_q8_embd_hot(cudaStream_t s) {
 //      double expert on the CPU's own Q8_0-rounded h.
 int check_mxfp4(int gu, int seed) {
     constexpr int64_t HD = 5120, FD = 2304;
-    int failures = 0;
+    int failures = check_down_shadow();
     cpu::NativeFmt f;
     std::string err;
     if (!cpu::native_fmt(gu, GGML_TYPE_MXFP4, HD, FD, f, err)) {

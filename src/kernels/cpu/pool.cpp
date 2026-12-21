@@ -696,7 +696,7 @@ void ExpertPool::native_down_range(int e, int r0, int r1) {
     }
     const void* hq[MAXT];
     for (int t = 0; t < j.nt; ++t) hq[t] = sb.hq[t];
-    native_down_rows(jf, j.blob, hq, j.nt, j.out, r0, r1);
+    native_down_rows(jf, j.blob, hq, j.nt, j.out, r0, r1, j.down_shadow);
 }
 
 void ExpertPool::native_quantize(int e) {
@@ -841,8 +841,10 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     const int tpt = any_exl3 ? 16 : (cpu_avx512_ok() ? kTasksPerThread : kTasksPerThreadAvx2);
     // One batch for the whole layer: an expert's down rows start once its own gate/up rows are done and quantized,
     // so there is no barrier between the three steps and the cores' speed differences cost one tail, not two.
-    // The share of tasks follows the share of bytes of the two projections.
     gu_share = (double) f.down_off / (double) (f.down_off + f.d_row * (size_t) f.n_embd);
+    const bool shadow = f.d_type == GGML_TYPE_MXFP4 && f.n_embd % 128 == 0 &&
+        std::any_of(jobs, jobs + nb, [](const ExpertJobMulti& j) { return j.down_shadow != nullptr; });
+    if (shadow) gu_share = 0.78;
     fused_n_ = nb;
     fused_tail_ = threads;
     fused_gu_parts_ = (std::min)((int) f.n_ff, (std::max)(1, (int) std::lround(tpt * threads * gu_share / nb)));
@@ -868,6 +870,7 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
             fused_d_parts_ = (std::min)(fused_d_parts_, (std::max)(1, (int) f.n_embd / 4));
         }
     }
+    if (shadow) { fused_d_gran_ = 128; fused_d_parts_ = (int) f.n_embd / 128; }
     if (nb > 0 && nb * (fused_gu_parts_ + fused_d_parts_) > 0xffff) {
         const int cap = (std::max)(2, 0xffff / nb);
         fused_gu_parts_ = (std::min)(fused_gu_parts_, (std::max)(1, cap / 2));
@@ -913,7 +916,7 @@ bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
     pend_t0_ = std::chrono::steady_clock::now();
     int tasks = split_multi_batch(f, jobs, n, pend_gu_share_);
     idle_stop();
-    if (n_groups_ > 0) {
+    if (n_groups_ > 0 && fused_d_gran_ != 128) {
         // each group's share of the rows in its own list, the same parts per expert in each
         const int G = n_groups_;
         group_gu_parts_ = (std::min)((int) f.n_ff / G, (std::max)(1, (fused_gu_parts_ + G - 1) / G));

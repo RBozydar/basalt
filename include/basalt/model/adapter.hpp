@@ -257,6 +257,8 @@ public:
     /// True when draft_batch cost scales with the requested draft count (e.g. a chained autoregressive drafter),
     /// so the planner bounds each slot's draft ask to its current window plus lookahead instead of max_window() - 1.
     virtual bool sequential_drafter() const { return false; }
+    /// Maximum drafts the confidence-based batch planner asks this session to verify.
+    virtual int confident_drafts() const { return 4; }
     /// The windows reqs[0..n) of the distinct sessions[0..n) (sessions of one model, this one among them) as one batch, the
     /// model's weights read once: each session ends as after its own decode_window(reqs[i]). The windows' rows total at most
     /// batch_rows().
@@ -337,6 +339,9 @@ public:
     /// Host milliseconds the last decode_window spent capturing and instantiating CUDA graphs; its time less these is what
     /// a window of its shape costs once captured.
     virtual double window_capture_ms() const { return 0.0; }
+    /// The last decode_batch window, including driver-owned capture and first-use work.
+    virtual bool batch_window_cold() const { return window_cold(); }
+    virtual double batch_window_capture_ms() const { return window_capture_ms(); }
     /// Totals for adaptive copies into the devices that run layers, evictions to RAM, and the copy worker.
     virtual core::DecodeHostTiming::AdaptStats decode_adapt_stats() const { return {}; }
     virtual int prompt_fold_window() const { return 1; }
@@ -372,8 +377,10 @@ public:
             if (Result r = peers[i]->draft_begin(anchors[i], pos[i], n[i]); !r.ok()) return r;
         return {};
     }
+    /// Sentinel for an unknown draft chance passed to DraftNeed (any negative value asks the policy for its best rate).
+    static constexpr float kUnknownChance = -1.0f;
     /// Whether draft `j` (from 0) of `n` can be in the next window, from the chances of drafts 0..j (the later ones not
-    /// known yet).
+    /// known yet; a negative `chance[j]`, e.g. `kUnknownChance`, means draft `j`'s own chance is not known yet either).
     using DraftNeed = std::function<bool(const float* chance, int j, int n)>;
     /// The drafts draft_begin started: `n` tokens and each one's estimated chance of acceptance, at most `max_n`. A
     /// session that makes its drafts in turn may stop before the first draft `need` rules out (when set): no window

@@ -83,8 +83,8 @@ public:
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt mistral5")) return code;
-        // the MTP block drafts its depth of tokens after the anchor unless --spec caps it
-        if (!o.spec_given) o.spec = 4;
+        // 4 drafts by default balances structured acceptance gain against extra draft sync/verify cost (explicit --spec up to kMaxDrafts + 1)
+        if (!o.spec_given) o.spec = 5;
         return std::nullopt;
     }
     // </s> ends a reply, [INST] opens a user turn, runs of [IMG] hold a picture's rows.

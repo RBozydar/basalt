@@ -4,20 +4,134 @@
 
 #include "basalt/core/device.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <new>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
+#if !defined(_WIN32)
+#include <sys/mman.h>
+#endif
 
 namespace basalt::core {
 
+void ExpertTier::enable_down_shadow() {
+    if (down_shadows_ || !kernels::cpu::cpu_avx512_ok()) return;
+    constexpr uint64_t reserve = 8ull << 30;
+    const uint64_t avail = platform::available_memory();
+    if (avail <= reserve) return;
+    uint64_t needed = 0;
+    for (int l = 0; l < n_layers_; ++l) {
+        const auto& f = fmt_[(size_t) l];
+        if (f.relu2_cap > 0.f && f.d_type == GGML_TYPE_MXFP4 && f.n_embd % 128 == 0 && f.n_ff % 64 == 0)
+            needed += f.d_row * (size_t) f.n_embd * n_expert_;
+    }
+    down_shadow_cap_ = std::min<uint64_t>({needed, avail - reserve, uint64_t{16} << 30});
+    if (!down_shadow_cap_) return;
+    auto source = platform::MappedFile::open_ro(s_.path, nullptr);
+    if (!source) return;
+    down_shadow_source_ = std::move(*source);
+    down_shadows_.reset(new (std::nothrow) DownShadow[(size_t) n_layers_ * n_expert_]);
+    if (!down_shadows_) { stop_down_shadow(); return; }
+#if !defined(_WIN32)
+    void* arena = mmap(nullptr, down_shadow_cap_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (arena != MAP_FAILED) {
+        down_shadow_arena_ = static_cast<uint8_t*>(arena);
+        madvise(arena, down_shadow_cap_, MADV_HUGEPAGE);
+    }
+#else
+    down_shadow_arena_ = static_cast<uint8_t*>(platform::alloc_aligned(down_shadow_cap_, 64));
+#endif
+    if (!down_shadow_arena_) { stop_down_shadow(); return; }
+    try { down_shadow_thread_ = std::thread(&ExpertTier::repack_down_shadows, this); }
+    catch (const std::system_error&) { stop_down_shadow(); }
+}
+
+const void* ExpertTier::down_shadow(int layer, int e, const uint8_t* blob) {
+    if (!down_shadows_ || !blob || layer < 0 || layer >= n_layers_ || e < 0 || e >= n_expert_) return nullptr;
+    auto& entry = down_shadows_[(size_t) layer * n_expert_ + e];
+    uint8_t state = entry.state.load(std::memory_order_acquire);
+    if (state == 2) return entry.ptr;
+    if (state != 0) return nullptr;
+    const auto& f = fmt_[(size_t) layer];
+    if (has_per_expert(layer) || f.relu2_cap <= 0.f || f.d_type != GGML_TYPE_MXFP4 ||
+        f.n_embd % 128 || f.n_ff % 64 || ram_idx_[(size_t) layer * n_expert_ + e] < 0) return nullptr;
+    if (!entry.state.compare_exchange_strong(state, 1, std::memory_order_acq_rel)) return nullptr;
+    std::unique_lock lock(down_shadow_mutex_, std::try_to_lock);
+    if (!lock.owns_lock() || down_shadow_stop_ || down_shadow_count_ == down_shadow_queue_.size()) {
+        entry.state.store(0, std::memory_order_release);
+        return nullptr;
+    }
+    const size_t tail = (down_shadow_head_ + down_shadow_count_) % down_shadow_queue_.size();
+    down_shadow_queue_[tail] = {layer, e, down_shadow_source_.data() + blob_off_at(layer, e)};
+    ++down_shadow_count_;
+    lock.unlock();
+    down_shadow_cv_.notify_one();
+    return nullptr;
+}
+
+void ExpertTier::repack_down_shadows() {
+    for (;;) {
+        DownShadowRequest request;
+        {
+            std::unique_lock lock(down_shadow_mutex_);
+            down_shadow_cv_.wait(lock, [&] { return down_shadow_stop_ || down_shadow_count_ != 0; });
+            if (down_shadow_stop_) return;
+            request = down_shadow_queue_[down_shadow_head_];
+            down_shadow_head_ = (down_shadow_head_ + 1) % down_shadow_queue_.size();
+            --down_shadow_count_;
+        }
+        const auto& f = fmt_[(size_t) request.layer];
+        auto& entry = down_shadows_[(size_t) request.layer * n_expert_ + request.expert];
+        const uint64_t bytes = f.d_row * (size_t) f.n_embd;
+        const uint64_t used = down_shadow_used_.load(std::memory_order_relaxed);
+        if (bytes > down_shadow_cap_ - used) { entry.state.store(3, std::memory_order_release); continue; }
+        if (platform::available_memory() < (8ull << 30) + bytes) {
+            entry.state.store(0, std::memory_order_release);
+            continue;
+        }
+        auto* dst = down_shadow_arena_ + used;
+        kernels::cpu::mxfp4_repack_down_colmajor(request.blob + f.down_off, dst, (int) f.n_embd, (int) f.n_ff);
+        down_shadow_used_.store(used + bytes, std::memory_order_relaxed);
+        entry.ptr = dst;
+        entry.state.store(2, std::memory_order_release);
+    }
+}
+
+void ExpertTier::stop_down_shadow() {
+    {
+        std::lock_guard lock(down_shadow_mutex_);
+        down_shadow_stop_ = true;
+    }
+    down_shadow_cv_.notify_one();
+    if (down_shadow_thread_.joinable()) down_shadow_thread_.join();
+    down_shadows_.reset();
+    if (down_shadow_arena_) {
+#if !defined(_WIN32)
+        munmap(down_shadow_arena_, down_shadow_cap_);
+#else
+        platform::free_aligned(down_shadow_arena_);
+#endif
+    }
+    down_shadow_arena_ = nullptr;
+    down_shadow_source_ = platform::MappedFile{};
+    down_shadow_cap_ = 0;
+    down_shadow_used_.store(0, std::memory_order_relaxed);
+    down_shadow_head_ = down_shadow_count_ = 0;
+    down_shadow_stop_ = false;
+}
+
 bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
+    stop_down_shadow();
     uint64_t max_blob = 0;
     for (const ExpertTierSpec::Layer& e : s_.layers) max_blob = std::max<uint64_t>(max_blob, e.blob_bytes);
     cover_ = homes_.ram;

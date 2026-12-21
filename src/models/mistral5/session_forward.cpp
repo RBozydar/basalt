@@ -180,8 +180,13 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
     mx8(w, s.qkv, xq ? nullptr : x, rows, w.proj);
     bf16(s.idx_kw.w, kwr, E, x, rows, w.kw, kwr);
     if (!keys_only) {
-        bk::layernorm_rows(x, s.q_norm, s.q_norm_b, rows, E, g_.idx_eps, w.xln, stream_);
-        mx8(w, s.idx_q, w.xln, rows, w.iq);
+        if (prompt_rows(rows)) {
+            bk::layernorm_rows(x, s.q_norm, s.q_norm_b, rows, E, g_.idx_eps, w.xln, stream_);
+            mx8(w, s.idx_q, w.xln, rows, w.iq);
+        } else {
+            layernorm_q8_1(x, s.q_norm, s.q_norm_b, rows, E, g_.idx_eps, w.xq, stream_);
+            mx8(w, s.idx_q, nullptr, rows, w.iq);
+        }
     }
     const float head_scale = 1.0f / (std::sqrt((float) g_.idx_dim) * std::sqrt((float) g_.idx_heads));
     if (segs_.empty() || state == -1) {
@@ -223,13 +228,30 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
             }
         } else {
             // Collect all rows' top-k picks across score-buffer passes, then launch whole-row attention once for the chunk.
+            // Deep contexts score and select in grouped 8,192-key slices so scores stay L2-resident across wider row batches.
             if (kb > g_.top_k) {
-                for (int r0 = row0; r0 < row0 + nrows; r0 += pass) {
-                    const int n = std::min(pass, row0 + nrows - r0);
-                    idx_scores_e4m3(q8 + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, g_.top_k, sc, kb,
-                                    w.scores, kb, stream_);
-                    idx_topk(w.scores, kb, pos + r0, n, g_.top_k, kb, w.sel + (size_t) (r0 - row0) * g_.top_k, w.top_scr,
-                             stream_);
+                if (kb > 16384 && g_.top_k <= 8192 && w.top_scr && w.score_cap >= 8192 && kb <= (int64_t) 128 * 8192) {
+                    const size_t top_cap = w.top_scr == static_cast<void*>(w.att)
+                                               ? (size_t) w.R * (size_t) g_.n_head * (size_t) g_.head_dim * sizeof(float)
+                                               : idx_topk_scratch_bytes(pass, g_.top_k, kb);
+                    int tpass = std::min(512, std::min(nrows, (int) (w.score_cap / 8192)));
+                    if (tpass >= 32) tpass = (tpass / 32) * 32;
+                    while (tpass > 32 && idx_topk_scratch_bytes(tpass, g_.top_k, kb) > top_cap) tpass -= 32;
+                    if (idx_topk_scratch_bytes(tpass, g_.top_k, kb) > top_cap) tpass = std::min(nrows, pass);
+                    for (int r0 = row0; r0 < row0 + nrows; r0 += tpass) {
+                        const int n = std::min(tpass, row0 + nrows - r0);
+                        idx_scores_topk_e4m3(q8 + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H,
+                                             g_.top_k, sc, kb, w.scores, w.score_cap,
+                                             w.sel + (size_t) (r0 - row0) * g_.top_k, w.top_scr, stream_);
+                    }
+                } else {
+                    for (int r0 = row0; r0 < row0 + nrows; r0 += pass) {
+                        const int n = std::min(pass, row0 + nrows - r0);
+                        idx_scores_e4m3(q8 + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, g_.top_k, sc, kb,
+                                        w.scores, kb, stream_);
+                        idx_topk(w.scores, kb, pos + r0, n, g_.top_k, kb, w.sel + (size_t) (r0 - row0) * g_.top_k, w.top_scr,
+                                 stream_);
+                    }
                 }
             }
             sdsa_attend_rows(w.proj + (size_t) row0 * ld, ld, pos + row0, w.sel, nrows, g_.n_head, g_.top_k, scale, sc,
@@ -388,9 +410,9 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             pend = {w.upd, nullptr, b.ffn.write, b.ffn.retain};
             continue;
         }
-        // After sparse attention the card's experts can finish before the shared MLP. Collect
-        // and project the routed rows on their own stream while the mixer writes its update.
-        const bool overlap = fork && b.moe.layer >= 0 && b.b.kind == Kind::Sdsa && !m_.experts()->peer();
+        // On decode windows without a peer tier, routed and mixer/shared-MLP buffers are disjoint: collect and project the
+        // routed rows on side_ while the mixer and shared MLP run on stream_.
+        const bool overlap = fork && b.moe.layer >= 0 && !m_.experts()->peer();
         const auto finish = [&] {
             WarmRegion warm[kWarmMaxRegions];
             int n_warm = 0;

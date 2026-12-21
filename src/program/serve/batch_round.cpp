@@ -186,7 +186,7 @@ bool Runtime::drain_split_pipeline() {
         job->wins[k].solo = job->n_act == 1;
         if (!slot_window_accept(b, job->wins[k])) return false;
         kept.push_back(job->wins[k].kept);
-        if (job->confident && job->wins[k].want > 0) job->wins[k].want = kSpecMax;
+        if (job->confident && job->wins[k].want > 0) job->wins[k].want = std::min(kSpecMax, slot_session(b).confident_drafts());
         else
             job->wins[k].want =
                 std::min(job->wins[k].want, std::min(job->per_slot_cap - 1, std::max(0, (job->spec_cap + job->share - 1) / job->share - 1)));
@@ -332,7 +332,8 @@ bool Runtime::batch_round() {
                 }
         } else {
             confident = total_act > 1;
-            if (confident) per_slot_cap = std::min(cap, kSpecMax + 1);
+            const int confident_max = std::min(kSpecMax, slot_session(slots_in[0]).confident_drafts());
+            if (confident) per_slot_cap = std::min(cap, confident_max + 1);
             std::vector<std::vector<double>> joint(slots_in.size());
             for (int i = 0; i < n_local; ++i) {
                 const BSlot& sl = bs[(size_t) slots_in[(size_t) i]];
@@ -341,7 +342,7 @@ bool Runtime::batch_round() {
                 for (int k = 0; k < max_k; ++k) joint[(size_t) i].push_back(all *= bpolicy->chance_rate(sl.dprob[k]));
             }
             const std::vector<int> share =
-                confident ? batch_confident_shares(joint, (int) bs.size(), cap, total_act) : batch_shares(joint, cap);
+                confident ? batch_confident_shares(joint, (int) bs.size(), cap, total_act, confident_max) : batch_shares(joint, cap);
             for (int i = 0; i < n_local; ++i) {
                 wins[(size_t) i].confident = confident;
                 slot_window_begin(slots_in[(size_t) i], wins[(size_t) i], std::min(share[(size_t) i], per_slot_cap));
@@ -384,7 +385,7 @@ bool Runtime::batch_round() {
             job.wins[k].solo = job.n_act == 1;
             if (!slot_window_accept(b, job.wins[k])) return false;
             kept.push_back(job.wins[k].kept);
-            if (job.confident && job.wins[k].want > 0) job.wins[k].want = kSpecMax;
+            if (job.confident && job.wins[k].want > 0) job.wins[k].want = std::min(kSpecMax, slot_session(b).confident_drafts());
             else
                 job.wins[k].want =
                     std::min(job.wins[k].want, std::min(job.per_slot_cap - 1, std::max(0, (job.spec_cap + job.share - 1) / job.share - 1)));
@@ -742,9 +743,10 @@ bool Runtime::batch_round() {
         round_win_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
         round_verify_ms += win_ms;
         round_win_rows += group_rows;
-        if (ss[0]->window_cold()) round_cold_or_reading = true;
-        if (dcost_on && n_act > 1 && group.size() > 1 && !group_busy_reading(group) && !ss[0]->window_cold()) {
-            const double obs_ms = win_ms - ss[0]->window_capture_ms();
+        const bool cold = group.size() > 1 ? ss[0]->batch_window_cold() : ss[0]->window_cold();
+        if (cold) round_cold_or_reading = true;
+        if (dcost_on && n_act > 1 && group.size() > 1 && !group_busy_reading(group) && !cold) {
+            const double obs_ms = win_ms - ss[0]->batch_window_capture_ms();
             if (obs_ms > 0.0) dcost.observe(bucket_up_rows(*ss[0], group_rows, batch_cap), obs_ms);
         }
         // every slot's tokens and the rows each keeps, then the group's drafts as one pass, then each slot's tokens out
@@ -789,9 +791,10 @@ bool Runtime::batch_round() {
                 // bound drafted tokens to what a slot's share of the batch window can verify next round; a confident round's
                 // slots draft the most the rule may take, or, when every slot's least drafts pass the cap, the even share
                 // batch_confident_shares leaves each
-                if (confident && wins[i].want > 0)
-                    wins[i].want = n_act * (kSpecMin + 1) > cap ? std::max(0, (cap + n_act - 1) / n_act - 1) : kSpecMax;
-                else wins[i].want = std::min(wins[i].want, std::min(per_slot_cap - 1, std::max(0, (spec_cap + n_act - 1) / n_act - 1)));
+                if (confident && wins[i].want > 0) {
+                    const int most = std::min(kSpecMax, slot_session(act[i]).confident_drafts());
+                    wins[i].want = n_act * (kSpecMin + 1) > cap ? std::max(0, (cap + n_act - 1) / n_act - 1) : most;
+                } else wins[i].want = std::min(wins[i].want, std::min(per_slot_cap - 1, std::max(0, (spec_cap + n_act - 1) / n_act - 1)));
                 // (with no draft row next round the slot keeps this round's ask: its chain still advances its draft K/V)
                 if (wins[i].want > 0 && full_windows && next_most > 0) wins[i].want = next_most;
             }

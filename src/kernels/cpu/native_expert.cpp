@@ -329,10 +329,6 @@ size_t native_act_stride() {
     return (n + 63) / 64 * 64;
 }
 
-#if defined(BASALT_ARCH_X86)
-void quantize_q8_0_avx512(const float* x, void* dst, int64_t k);
-#endif
-
 namespace {
 
 void quantize_act(int act_type, const float* x, void* dst, int64_t n) {
@@ -396,7 +392,13 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         u.n_ff = u.n_ffk = f.n_embd;
         u.n_embd = f.n_ff;
         u.tail = 0;
-        native_down_rows(u, blob, act, nt, ff, r0, r1);
+        native_down_rows(u, blob, act, nt, ff, r0, r1, nullptr, false);
+#if defined(BASALT_ARCH_X86)
+        if (cpu_avx512_ok()) {
+            for (int t = 0; t < nt; ++t) relu2_cap_avx512(ff[t] + r0, r1 - r0, f.relu2_cap);
+            return;
+        }
+#endif
         const float c = f.relu2_cap;
         const bool fin_c = std::isfinite(c);
         const float sat = fin_c ? 10.0f * c : INFINITY;
@@ -525,7 +527,7 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
 }
 
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
-                      int r0, int r1) {
+                      int r0, int r1, const void* down_shadow, bool allow_sparse) {
     if (exl3_supported(f.d_type) || stq_pair_supported(f.d_type)) {
         if (stq_pair_supported(f.d_type)) stq_down_rows(exl3_isa(), f, blob, (const float* const*) hq, nt, out, r0, r1);
         else exl3_down_rows(exl3_isa(), f, blob, (const float* const*) hq, nt, out, r0, r1);
@@ -565,8 +567,10 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         nvfp4_256_down_rows(blob + f.down_off, f.d_row, n, sd, hq, nt, out, r0, r1);
         return;
     }
-    if (avx512 && f.d_type == GGML_TYPE_MXFP4 && mxfp4_512_fits((int) f.n_embd, (int) f.n_ff)) {
-        mxfp4_512_down_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
+    if constexpr (platform::kX86) if (avx512 && f.d_type == GGML_TYPE_MXFP4 && mxfp4_512_fits((int) f.n_embd, (int) f.n_ff)) {
+        if (down_shadow)
+            mxfp4_512_down_colmajor(blob + f.down_off, down_shadow, (int) f.n_embd, n, hq, nt, out, r0, r1);
+        else mxfp4_512_down_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1, allow_sparse);
         return;
     }
     if (avx2 && f.d_type == GGML_TYPE_MXFP4 && mxfp4_256_fits((int) f.n_embd, (int) f.n_ff)) {
@@ -603,6 +607,27 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
             out[t][r] = f.tail ? s * sd : s;
         }
     }
+}
+
+void mxfp4_repack_down_colmajor(const void* canonical, void* shadow, int n_out, int n_in) {
+    if (n_out <= 0 || n_in <= 0 || n_out % 128 || n_in % 32) return;
+    const int nb = n_in / 32;
+    const auto* src = (const uint8_t*) canonical;
+    auto* scales = (uint8_t*) shadow;
+    auto* columns = scales + (size_t) n_out * nb;
+    for (int rb = 0; rb < n_out / 128; ++rb)
+        for (int b = 0; b < nb; ++b) {
+            for (int r = 0; r < 128; ++r)
+                scales[((size_t) rb * nb + b) * 128 + r] = src[((size_t) (rb * 128 + r) * nb + b) * 17];
+            for (int j = 0; j < 32; ++j)
+                for (int r = 0; r < 64; ++r) {
+                    const size_t a = ((size_t) (rb * 128 + r) * nb + b) * 17 + 1 + j % 16;
+                    const size_t c = a + (size_t) 64 * nb * 17;
+                    const int shift = j < 16 ? 0 : 4;
+                    columns[((size_t) rb * n_in + b * 32 + j) * 64 + r] =
+                        (uint8_t) (((src[a] >> shift) & 15) | (((src[c] >> shift) & 15) << 4));
+                }
+        }
 }
 
 }  // namespace basalt::kernels::cpu

@@ -7,6 +7,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
 
 namespace basalt::models::mistral5 {
@@ -636,33 +637,50 @@ __global__ void __launch_bounds__(kTopThreads) idx_topk_kernel(const float* __re
 }
 
 template <bool REG8K>
-__global__ void __launch_bounds__(kTopThreads) idx_topk_chunk_kernel(const float* __restrict__ scores, int64_t ld,
-                                                                     const int32_t* __restrict__ pos, int top_k, int chunk,
-                                                                     int chunks, uint64_t* __restrict__ cand,
-                                                                     int* __restrict__ count) {
-    ::basalt::kernels::pdl_wait();
-    const int c = blockIdx.x, r = blockIdx.y;
-    const int64_t n = (int64_t) pos[r] + 1, c0 = (int64_t) c * chunk;
+__device__ void idx_topk_chunk_stage(const float* __restrict__ s, int r, int c, int64_t n, int top_k, int chunk,
+                                     int chunks, uint64_t* __restrict__ cand, int* __restrict__ count) {
+    const int64_t c0 = (int64_t) c * chunk;
     if (n <= top_k || c0 >= n) return;
     const int64_t m = min((int64_t) chunk, n - c0);
     const uint32_t take = (uint32_t) min((int64_t) top_k, m);
-    const float* s = scores + (size_t) r * ld + c0;
     if (threadIdx.x == 0) count[(size_t) r * chunks + c] = (int) take;
+    uint64_t* o = cand + ((size_t) r * chunks + c) * top_k;
+    const uint32_t c0_u = (uint32_t) c0;
     if (m <= (int64_t) take) {
-        uint64_t* o = cand + ((size_t) r * chunks + c) * top_k;
-        const uint32_t c0_u = (uint32_t) c0;
         for (int64_t i = threadIdx.x; i < m; i += kTopThreads)
             o[i] = ((uint64_t) order_key(s[i]) << 32) | (c0_u + (uint32_t) i);
         return;
     }
     __shared__ TopRadixShared sm;
-    auto emit = [&](int rank, int64_t i, uint32_t k) {
-        const size_t base = ((size_t) blockIdx.y * chunks + blockIdx.x) * top_k;
-        const uint32_t off = (uint32_t) ((int64_t) blockIdx.x * chunk);
-        cand[base + rank] = ((uint64_t) k << 32) | (off + (uint32_t) i);
-    };
+    auto emit = [&](int rank, int64_t i, uint32_t k) { o[rank] = ((uint64_t) k << 32) | (c0_u + (uint32_t) i); };
     if constexpr (REG8K) top_select_f32_reg8k_stage(sm, s, (int) m, take, emit);
     else top_select_f32_stage(sm, s, m, take, emit);
+}
+
+template <bool REG8K>
+__global__ void __launch_bounds__(kTopThreads) idx_topk_chunk_kernel(const float* __restrict__ scores, int64_t ld,
+                                                                     const int32_t* __restrict__ pos, int top_k, int chunk,
+                                                                     int chunks, uint64_t* __restrict__ cand,
+                                                                     int* __restrict__ count) {
+    ::basalt::kernels::pdl_wait();
+    const int c = (int) blockIdx.x, r = (int) blockIdx.y;
+    const int64_t c0 = (int64_t) c * chunk;
+    idx_topk_chunk_stage<REG8K>(scores + (size_t) r * ld + c0, r, c, (int64_t) pos[r] + 1, top_k, chunk, chunks, cand,
+                                count);
+}
+
+__global__ void __launch_bounds__(kTopThreads) idx_topk_chunk_slice_kernel(const float* __restrict__ scores, int64_t ld,
+                                                                           const int32_t* __restrict__ pos, int top_k,
+                                                                           int ch0, int chunk, int chunks,
+                                                                           uint64_t* __restrict__ cand,
+                                                                           int* __restrict__ count) {
+    ::basalt::kernels::pdl_wait();
+    const int local_ch = (int) blockIdx.x;
+    const int ch = ch0 + local_ch;
+    const int row = (int) blockIdx.y;
+    const int64_t score_base = (int64_t) local_ch * chunk;
+    idx_topk_chunk_stage<true>(scores + (size_t) row * ld + score_base, row, ch, (int64_t) pos[row] + 1, top_k, chunk,
+                               chunks, cand, count);
 }
 
 __global__ void __launch_bounds__(kTopThreads) idx_topk_merge_kernel(const int32_t* __restrict__ pos, int top_k, int chunk,
@@ -752,6 +770,34 @@ __global__ void __launch_bounds__(kTopThreads) idx_topk_merge_groups_kernel(
     } else {
         top_select_cand_stage(sm, cr, total_valid, (uint32_t) top_k,
                               [&](int rank, int64_t i, uint32_t) { sel[(size_t) r * top_k + rank] = (int32_t) (cr[i] & 0xffffffffu); });
+    }
+}
+
+int top_chunks(int top_k, int64_t max_keys) {
+    if (max_keys < kTopChunkMinKeys) return 1;
+    const int64_t min_chunk = std::max<int64_t>(kTopChunkKeys, top_k);
+    const int64_t by_keys = (max_keys + min_chunk - 1) / min_chunk;
+    return (int) std::max<int64_t>(1, std::min<int64_t>(by_keys, kTopMaxChunks));
+}
+
+void launch_idx_topk_merge(const int32_t* pos, int rows, int top_k, int chunk, int chunks, void* scratch, int32_t* sel,
+                           cudaStream_t st) {
+    auto* cand = static_cast<const uint64_t*>(scratch);
+    auto* count = reinterpret_cast<const int*>(static_cast<const uint8_t*>(scratch) +
+                                               (size_t) rows * chunks * top_k * sizeof(uint64_t));
+    if (chunks > kTopMergeFan) {
+        const int groups = (chunks + kTopMergeFan - 1) / kTopMergeFan;
+        const size_t listed =
+            ((size_t) rows * chunks * ((size_t) top_k * sizeof(uint64_t) + sizeof(int)) + 255) & ~(size_t) 255;
+        auto* gcand = reinterpret_cast<uint64_t*>(static_cast<uint8_t*>(scratch) + listed);
+        auto* gcount = reinterpret_cast<int*>(gcand + (size_t) rows * groups * top_k);
+        ::basalt::kernels::launch_pdl(idx_topk_group_kernel, dim3((unsigned) groups, (unsigned) rows), dim3(kTopThreads),
+                                      0, st, pos, top_k, chunk, chunks, groups, cand, count, gcand, gcount);
+        ::basalt::kernels::launch_pdl(idx_topk_merge_groups_kernel, dim3((unsigned) rows), dim3(kTopThreads), 0, st, pos,
+                                      top_k, chunk, groups, (const uint64_t*) gcand, (const int*) gcount, sel);
+    } else {
+        ::basalt::kernels::launch_pdl(idx_topk_merge_kernel, dim3((unsigned) rows), dim3(kTopThreads), 0, st, pos, top_k,
+                                      chunk, chunks, cand, count, sel);
     }
 }
 

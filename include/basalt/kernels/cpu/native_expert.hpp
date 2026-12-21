@@ -89,6 +89,9 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
                     int r0, int r1);
 /// out[t][r] = down_r . hq[t] for rows r in [r0, r1) (NVFP4: times s_down).
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
-                      int r0, int r1);
+                      int r0, int r1, const void* down_shadow = nullptr, bool allow_sparse = true);
+
+/// Pure C++ lossless transpose; requires n_out % 128 == 0 and n_in % 32 == 0.
+void mxfp4_repack_down_colmajor(const void* canonical, void* shadow, int n_out, int n_in);
 
 }  // namespace basalt::kernels::cpu

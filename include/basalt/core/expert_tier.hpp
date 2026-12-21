@@ -31,11 +31,15 @@
 #include <cuda_runtime.h>
 
 #include <atomic>
+#include <array>
+#include <condition_variable>
 #include <cstdint>
 #include <chrono>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace basalt::core {
@@ -360,6 +364,9 @@ public:
     /// The host bytes of (layer, e): its pinned RAM place, else the mapped file when the file holds experts; null when
     /// neither has it (it is on a card).
     const uint8_t* host_blob(int layer, int e) const;
+    /// Enables a bounded, unpinned cache; no expert is transposed until its first CPU visit.
+    void enable_down_shadow();
+    const void* down_shadow(int layer, int e, const uint8_t* blob);
     /// The pinned RAM bytes of (layer, e) when it is page-locked in host RAM (even if also resident on main VRAM), else null.
     const uint8_t* pinned_blob(int layer, int e) const;
     /// The first second card (null without any): for "is there a second card" questions; per-layer work takes peer_for.
@@ -672,6 +679,24 @@ private:
 
     std::vector<core::RamAllocation> ram_allocations_;
     std::vector<core::RamPin> ram_pins_;    ///< [layer] what each span's pin got
+    struct DownShadow {
+        std::atomic<uint8_t> state{0};   // empty, building, ready, unavailable
+        uint8_t* ptr = nullptr;
+    };
+    struct DownShadowRequest { int layer, expert; const uint8_t* blob; };
+    void stop_down_shadow();
+    void repack_down_shadows();
+    std::unique_ptr<DownShadow[]> down_shadows_;
+    platform::MappedFile down_shadow_source_; // immutable source; RAM slots can be reassigned during promotion
+    uint8_t* down_shadow_arena_ = nullptr;
+    std::thread down_shadow_thread_;
+    std::mutex down_shadow_mutex_;
+    std::condition_variable down_shadow_cv_;
+    std::array<DownShadowRequest, 512> down_shadow_queue_{};
+    size_t down_shadow_head_ = 0, down_shadow_count_ = 0;
+    bool down_shadow_stop_ = false;
+    uint64_t down_shadow_cap_ = 0;
+    std::atomic<uint64_t> down_shadow_used_{0};
     std::vector<uint8_t*> ram_;             ///< [layer] cover_ + 1 pinned expert slots (or exact compact bytes when ram_compact_[layer])
     std::vector<uint8_t> ram_compact_;      ///< [layer] 1 when v8 compact packing is active for this layer (homes_.file == 0)
     std::vector<uint64_t> ram_compact_span_;///< [layer] exact byte span of compact-packed RAM experts in this layer

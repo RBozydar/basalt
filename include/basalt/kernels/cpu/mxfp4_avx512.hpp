@@ -19,5 +19,13 @@ void mxfp4_512_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n,
 /// out[t][r] = w_r . a[t] for rows [r0, r1).
 void mxfp4_512_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                          int r0, int r1);
+void mxfp4_512_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
+                         int r0, int r1, bool allow_sparse);
+
+void quantize_q8_0_avx512(const float* x, void* dst, int64_t k);
+void relu2_cap_avx512(float* h, int n, float cap);
+/// Shadow has n_out*n_in/32 scale bytes, followed by packed columns in 128-row blocks.
+void mxfp4_512_down_colmajor(const uint8_t* canonical, const void* shadow, int n_out, int n_in,
+                            const void* const* act, int nt, float* const* out, int r0, int r1);
 
 }  // namespace basalt::kernels::cpu

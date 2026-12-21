@@ -41,6 +41,7 @@ namespace basalt::kernels::cpu {
 /// single-token job's.
 struct ExpertJobMulti {
     const uint8_t* blob = nullptr;
+    const void* down_shadow = nullptr;
     int nt = 0;
     const ActQ* act[MAXT] = {};
     float* out[MAXT] = {};

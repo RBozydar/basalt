@@ -117,9 +117,7 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     // Prompt chunks collect all R rows' top-k indices before one whole-chunk sdsa_attend_rows launch.
     // Once sdsa_keys finishes its layernorm (w.xln = w.xr), w.xr is dead through sdsa_attend_rows whenever w.qf sits in w.xa.
     const bool sel_in_xr = chunk && qf_in_xa && (int64_t) R * g.top_k <= hidden;
-    const int64_t sel_rows = (batch || (chunk && (share || (int64_t) R * g.top_k > hidden || out % 64 != 0 || 2 * out > hidden)))
-                                 ? R
-                                 : w.pass;
+    const int64_t sel_rows = (batch || chunk) ? R : w.pass;
     w.sel = sel_in_xr ? reinterpret_cast<int32_t*>(w.xr) : (int32_t*) a((size_t) sel_rows * g.top_k * 4);
     w.attn_scr = a(attn_scratch_bytes(batch ? R : std::min(w.pass, kRows), g.n_head, g.top_k, context));   // windows only: a chunk's rows take sdsa_attend_rows
     size_t top_bytes = 256;
@@ -197,9 +195,10 @@ void lay_drafts(Drafts& d, const Geometry& g, int64_t context, A&& a) {
 }
 // ... and each session's own: its chain's positions and tokens, its picks' log probabilities.
 template <class A>
-void lay_draft_own(Drafts& d, A&& a) {
+void lay_draft_own(Drafts& d, const Geometry& g, A&& a) {
     d.lp = (float*) a((size_t) kMaxDrafts * bk::kLogprobStride * 4);
     d.io = (int32_t*) a((2 * kMaxDrafts + 1) * 4);   // positions [kMaxDrafts], the anchor, the drafts [kMaxDrafts]
+    d.w.hn = (float*) a((size_t) g.n_embd * 4);
 }
 // The bytes of a session's fixed region.
 uint64_t fixed_bytes(const Geometry& g, bool mtp) {
@@ -208,7 +207,7 @@ uint64_t fixed_bytes(const Geometry& g, bool mtp) {
     lay_own(o, g, b);
     if (mtp) {
         Drafts d;
-        lay_draft_own(d, b);
+        lay_draft_own(d, g, b);
     }
     return b.at;
 }
@@ -319,6 +318,7 @@ uint64_t scratch_bytes(const Geometry& g, int rows, int64_t context, bool mtp) {
 BatchScratch::~BatchScratch() {
     for (cudaEvent_t& e : stage_ev)
         if (e) cudaEventDestroy(e);
+    dr.shared.graphs.clear();
     shared.graphs.clear();
     for (void* p : bufs) cudaFree(p);
     if (io_h) cudaFreeHost(io_h);
@@ -331,6 +331,7 @@ BatchScratch::~BatchScratch() {
 
 bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, int slots, bool mtp, std::string& err) {
     b.shared.set_slots(slots);
+    b.dr.shared.set_slots(slots);
     bool ok = true;
     const auto a = [&](size_t n) { return core::device_take(b.bufs, n, ok); };
     lay_work(b.solo, g, kRows, context, a);
@@ -452,7 +453,7 @@ bool Session::init(std::string& err) {
     if (mtp) {
         const Drafts& d = m_.batch().draft;
         ds_.w = d.w, ds_.hin = d.hin, ds_.cat = d.cat, ds_.x = d.x, ds_.res = d.res, ds_.logits = d.logits, ds_.lp_scr = d.lp_scr, ds_.screen = d.screen;
-        lay_draft_own(ds_, b);
+        lay_draft_own(ds_, g_, b);
     }
     gs_ = o.gs, gs_win_ = o.gs_win, gconv_ = o.gconv, rec_in_ = o.rec_in, rec_conv_ = o.rec_conv, rec_ab_ = o.rec_ab;
     gs_floats_ = (size_t) g_.gdp_layers() * g_.gdp.heads * kGdpV * kGdpK;
