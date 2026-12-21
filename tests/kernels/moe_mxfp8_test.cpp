@@ -77,13 +77,13 @@ void fill_mxfp4(uint8_t* dst, int64_t rows, int64_t cols, uint64_t seed) {
     }
 }
 
-// The MXFP4-weight product: experts of [256 x C] with 0, 56, 67, 96, 97, 191 and 271 rows (0-row, 56-row
+// The MXFP4-weight product: experts of [256 x C] with uneven counts around both tile boundaries (0-row, 56-row
 // warp_m=1 LiveMT=1 path, 96/97 block boundary, 191 just short of two full blocks and a tail past two blocks) gathered
 // from 91 tokens and scattered, against double precision over the stored activation codes and E2M1 codes; and a row
 // alone the same bits. The non-GATHER instantiation (ids = null, the down product's) runs the same pairs too.
 int mxfp4_section(int C) {
     const int R = 256, tokens = 91;
-    const int counts[] = {0, 56, 67, 96, 97, 191, 271};
+    const int counts[] = {0, 56, 67, 96, 97, 191, 192, 193, 385, 271};
     const int n = (int) (sizeof(counts) / sizeof(counts[0]));
     int pairs = 0;
     for (int c : counts) pairs += c;
@@ -117,8 +117,18 @@ int mxfp4_section(int C) {
     p.base = dw; p.stride = stride; p.w_rows = R; p.w_cols = C; p.n = n; p.act = da; p.act_rows = tokens;
     p.bounds = db; p.blk_off = dblk; p.blocks = mx::max_blocks_w4(pairs, n); p.ids = dids; p.dst_ids = ddst; p.dst = dout;
     p.ld_dst = R; p.w_mxfp4 = true;
-    mx::run(p, nullptr);
-    ck(cudaDeviceSynchronize(), "mxfp4 product");
+    auto compare_tiles = [&](const mx::Product& product, void* out, size_t bytes) {
+        std::vector<uint8_t> narrow(bytes), wide(bytes);
+        for (bool use_wide : {false, true}) {
+            ck(cudaMemset(out, use_wide ? 0xff : 0, bytes), "clear W4");
+            mx::run(product, nullptr, use_wide);
+            ck(cudaMemcpy((use_wide ? wide : narrow).data(), out, bytes, cudaMemcpyDeviceToHost), "W4 output");
+        }
+        if (narrow != wide) std::printf("W4 96 vs 192 differs (gather=%d relu2=%d)\n",
+                                       product.ids != nullptr, product.relu2_act != nullptr);
+        return narrow == wide;
+    };
+    bool tiles_ok = compare_tiles(p, dout, (size_t) pairs * R * 4);
     std::vector<uint8_t> ha(mx::act_bytes(tokens, C));
     std::vector<float> hout((size_t) pairs * R);
     ck(cudaMemcpy(ha.data(), da, ha.size(), cudaMemcpyDeviceToHost), "copy");
@@ -152,7 +162,7 @@ int mxfp4_section(int C) {
     mx::plan_blocks_w4(db, n, dblk, nullptr);
     p.blocks = mx::max_blocks_w4(1, n);
     ck(cudaMemset(dout, 0, (size_t) pairs * R * 4), "memset");
-    mx::run(p, nullptr);
+    mx::run(p, nullptr, true);
     std::vector<float> alone(R);
     ck(cudaMemcpy(alone.data(), dout + (size_t) hdst[hb[last]] * R, R * 4, cudaMemcpyDeviceToHost), "copy");
     const bool same = std::memcmp(alone.data(), hout.data() + (size_t) hdst[hb[last]] * R, R * 4) == 0;
@@ -175,8 +185,7 @@ int mxfp4_section(int C) {
     f.relu2_act = dh;
     f.relu2_rows = pairs;
     f.relu2_cap = cap;
-    mx::run(f, nullptr);
-    ck(cudaDeviceSynchronize(), "relu2 product");
+    tiles_ok &= compare_tiles(f, dh, mx::act_bytes(pairs, R));
     std::vector<uint8_t> hh(mx::act_bytes(pairs, R));
     ck(cudaMemcpy(hh.data(), dh, hh.size(), cudaMemcpyDeviceToHost), "copy");
     const size_t hsoff = ((size_t) pairs * R + 15) & ~(size_t) 15;
@@ -227,8 +236,7 @@ int mxfp4_section(int C) {
     p.ids = nullptr;
     p.blocks = mx::max_blocks_w4(pairs, n);
     ck(cudaMemset(dout, 0, (size_t) pairs * R * 4), "memset");
-    mx::run(p, nullptr);
-    ck(cudaDeviceSynchronize(), "mxfp4 product (no gather)");
+    tiles_ok &= compare_tiles(p, dout, (size_t) pairs * R * 4);
     std::vector<float> houtn((size_t) pairs * R);
     ck(cudaMemcpy(houtn.data(), dout, houtn.size() * 4, cudaMemcpyDeviceToHost), "copy");
     const size_t nsoff = ((size_t) pairs * C + 15) & ~(size_t) 15;
@@ -252,42 +260,428 @@ int mxfp4_section(int C) {
             }
     std::printf("moe_mxfp8 MXFP4 weights, non-GATHER: max_rel=%.3e\n", worst_n);
     for (void* q : {(void*) dw, (void*) dx, (void*) dout, da, (void*) db, (void*) dids, (void*) ddst, (void*) dblk, dh, da_n}) cudaFree(q);
-    return worst < 2e-5 && worst_n < 2e-5 && same && relu2_ok ? 0 : 1;
+    return tiles_ok && worst < 2e-5 && worst_n < 2e-5 && same && relu2_ok ? 0 : 1;
 }
 
-// The MXFP4 product at Mistral 5 Nano's shapes: 8,192 tokens x 10 experts over 512 experts, up [4096 x 768] and down
+// The MXFP4 product at Mistral 5 Nano's shapes: 16,384 tokens x 10 experts over 512 experts, up [4096 x 768] and down
 // [768 x 4096].
 void mxfp4_bench() {
-    const int n = 512, rows = 8192, pairs = rows * 10, L = 768, F = 4096;
+    const int n = 512, rows = 16384, pairs = rows * 10, L = 768, F = 4096;
     const size_t up = (size_t) F * (L / 32) * 17, dn = (size_t) L * (F / 32) * 17, stride = (up + dn + 15) / 16 * 16;
-    uint8_t* dw; cudaMalloc(&dw, (size_t) n * stride + 64); cudaMemset(dw, 0x22, (size_t) n * stride);
-    void *dax, *dah; cudaMalloc(&dax, mx::act_bytes(rows, L)); cudaMalloc(&dah, mx::act_bytes(pairs, F));
-    cudaMemset(dax, 0x30, mx::act_bytes(rows, L)); cudaMemset(dah, 0x30, mx::act_bytes(pairs, F));
-    float* dout; cudaMalloc(&dout, (size_t) pairs * F * 4);
+    uint8_t* dw;
+    ck(cudaMalloc(&dw, (size_t) n * stride + 64), "malloc W4");
+    ck(cudaMemset(dw, 0x78, (size_t) n * stride), "fill W4");
+    void *dax, *dah;
+    ck(cudaMalloc(&dax, mx::act_bytes(rows, L)), "malloc W4 input");
+    ck(cudaMalloc(&dah, mx::act_bytes(pairs, F)), "malloc W4 hidden");
+    ck(cudaMemset(dax, 0x70, mx::act_bytes(rows, L)), "fill W4 input");
+    float* dout; ck(cudaMalloc(&dout, (size_t) pairs * L * 4), "malloc W4 output");
     std::vector<int32_t> hb(n + 1), hids(pairs);
     for (int j = 0; j <= n; ++j) hb[j] = (int) ((int64_t) j * pairs / n);
-    for (int i = 0; i < pairs; ++i) hids[i] = i % rows;
-    int32_t *db, *dids, *dblk;
+    std::vector<int32_t> scatter(pairs);
+    for (int i = 0; i < pairs; ++i) {
+        scatter[i] = (i % rows) * 10 + i / rows;
+        hids[i] = scatter[i] / 10;
+    }
+    int32_t *db, *dids, *dblk, *ddst;
+    ck(cudaMalloc(&ddst, pairs * 4), "malloc scatter");
+    ck(cudaMemcpy(ddst, scatter.data(), pairs * 4, cudaMemcpyHostToDevice), "copy scatter");
     cudaMalloc(&db, (n + 1) * 4); cudaMalloc(&dids, pairs * 4); cudaMalloc(&dblk, (n + 1) * 4);
     cudaMemcpy(db, hb.data(), (n + 1) * 4, cudaMemcpyHostToDevice);
     cudaMemcpy(dids, hids.data(), pairs * 4, cudaMemcpyHostToDevice);
     mx::plan_blocks_w4(db, n, dblk, nullptr);
     mx::Product u{};
     u.base = dw; u.stride = stride; u.w_rows = F; u.w_cols = L; u.n = n; u.act = dax; u.act_rows = rows; u.bounds = db;
-    u.blk_off = dblk; u.blocks = mx::max_blocks_w4(pairs, n); u.ids = dids; u.dst = dout; u.ld_dst = F; u.w_mxfp4 = true;
+    u.blk_off = dblk; u.blocks = mx::max_blocks_w4(pairs, n); u.ids = dids; u.w_mxfp4 = true;
     mx::Product d = u;
-    d.w_off = up; d.w_rows = L; d.w_cols = F; d.act = dah; d.act_rows = pairs; d.ids = nullptr; d.ld_dst = L;
+    d.w_off = up; d.w_rows = L; d.w_cols = F; d.act = dah; d.act_rows = pairs; d.ids = nullptr;
+    d.ld_dst = L; d.dst = dout; d.dst_ids = ddst;
+    u.relu2_act = dah; u.relu2_rows = pairs; u.relu2_cap = 2.0f;
     cudaEvent_t a, b; cudaEventCreate(&a); cudaEventCreate(&b);
     for (const mx::Product* pr : {&u, &d}) {
-        mx::run(*pr, nullptr);
-        cudaEventRecord(a);
-        for (int i = 0; i < 5; ++i) mx::run(*pr, nullptr);
-        cudaEventRecord(b); cudaEventSynchronize(b);
-        float ms; cudaEventElapsedTime(&ms, a, b); ms /= 5.0f;
-        std::printf("mxfp4 %-4s 8192 tok x 10 of 512: %7.1f us (%5.1f TOP/s)\n", pr == &u ? "up" : "down", ms * 1e3,
-                    2.0 * pairs * (double) L * F / (ms * 1e9));
+        auto measure = [&](bool wide) {
+            mx::run(*pr, nullptr, wide);
+            ck(cudaEventRecord(a), "start W4");
+            for (int i = 0; i < 5; ++i) mx::run(*pr, nullptr, wide);
+            ck(cudaEventRecord(b), "stop W4");
+            ck(cudaEventSynchronize(b), "sync W4");
+            float ms;
+            ck(cudaEventElapsedTime(&ms, a, b), "time W4");
+            return ms / 5.0;
+        };
+        const double a1 = measure(false), b1 = measure(true), b2 = measure(true), a2 = measure(false);
+        const double t96 = (a1 + a2) / 2, t192 = (b1 + b2) / 2, ops = 2.0 * pairs * L * F;
+        std::printf("mxfp4 %-4s %d tok x 10 of 512: 96=%.1f us (%.1f TOP/s) 192=%.1f us (%.1f TOP/s) %.2fx\n",
+                    pr == &u ? "up" : "down", rows, t96 * 1e3, ops / (t96 * 1e9), t192 * 1e3, ops / (t192 * 1e9), t96 / t192);
     }
-    for (void* q : {(void*) dw, dax, dah, (void*) dout, (void*) db, (void*) dids, (void*) dblk}) cudaFree(q);
+    cudaEventDestroy(a);
+    cudaEventDestroy(b);
+    for (void* q : {(void*) dw, dax, dah, (void*) dout, (void*) db, (void*) dids, (void*) dblk, (void*) ddst}) cudaFree(q);
+}
+
+struct DenseShape {
+    const char* name;
+    int N;
+    int K;
+    bool relu = false;
+};
+
+constexpr DenseShape kMistral5Dense[] = {
+    {"gdp_in",   18432,  3072},
+    {"gdp_out",   3072,  1536},
+    {"sdsa_qkv",  4608,  3072},
+    {"sdsa_out",  3072,  4096},
+    {"ffn_up",   12288,  3072},
+    {"ffn_down",  3072, 12288},
+    {"shared_up", 4096,  3072, true},
+    {"dense_up", 12288,  3072, true},
+};
+
+double dot_mxfp8_row(const uint8_t* ac, const uint8_t* as, const block_mxfp8* wb, int cols) {
+    double sum = 0.0;
+    for (int b = 0; b < cols / 128; ++b) {
+        for (int sb = 0; sb < 4; ++sb) {
+            const double d_a = ue8m0_d(as[b * 4 + sb]);
+            const double d_w = ue8m0_d(wb[b].d[sb]);
+            double part = 0.0;
+            for (int k = 0; k < 32; ++k) part += e4m3_d(ac[b * 128 + sb * 32 + k]) * e4m3_d(wb[b].qs[sb * 32 + k]);
+            sum += part * d_a * d_w;
+        }
+    }
+    return sum;
+}
+
+// Compare every byte with the fused product, plus independent double dots for sampled complete scale groups.
+bool check_relu2(const mx::Product& p, const void* ref, const block_mxfp8* w, const char* label,
+                 std::vector<uint8_t>& first_row) {
+    const int M = (int) p.act_rows, N = (int) p.w_rows, K = (int) p.w_cols;
+    const size_t codes = (size_t) M * N;
+    std::vector<uint8_t> got(mx::act_bytes(M, N)), fused(got.size()), act(mx::act_bytes(M, K));
+    ck(cudaMemcpy(got.data(), p.relu2_act, got.size(), cudaMemcpyDeviceToHost), "copy Lt planes");
+    ck(cudaMemcpy(fused.data(), ref, got.size(), cudaMemcpyDeviceToHost), "copy fused planes");
+    ck(cudaMemcpy(act.data(), p.act, act.size(), cudaMemcpyDeviceToHost), "copy inputs");
+    size_t code_diff = 0, scale_diff = 0;
+    double max_abs = 0, max_rel = 0;
+    for (size_t i = 0; i < got.size(); ++i) {
+        if (got[i] == fused[i] && (i >= codes || got[codes + i / 32] == fused[codes + i / 32])) continue;
+        if (i >= codes) { ++scale_diff; continue; }
+        if (got[i] != fused[i]) ++code_diff;
+        const double x = e4m3_d(got[i]) * ue8m0_d(got[codes + i / 32]);
+        const double y = e4m3_d(fused[i]) * ue8m0_d(fused[codes + i / 32]);
+        max_abs = std::max(max_abs, std::abs(x - y));
+        max_rel = std::max(max_rel, std::abs(x - y) / std::max(1.0, std::abs(y)));
+    }
+    const double cap = p.relu2_cap;
+    int cpu_codes = 0, cpu_scales = 0, far = 0;
+    double cpu_abs = 0, cpu_rel = 0;
+    for (int m : {0, 1, 511, 512, M / 2 + 1, M - 2, M - 1}) {
+        for (int n : {0, 128, N / 2, N - 32}) {
+            double values[32], peak = 0;
+            for (int k = 0; k < 32; ++k) {
+                const double dot = dot_mxfp8_row(act.data() + (size_t) m * K,
+                    act.data() + (size_t) M * K + m * (K / 32), w + (n + k) * (K / 128), K);
+                const double y = std::max(0.0, cap * std::tanh(dot / cap));
+                values[k] = y * y;
+                peak = std::max(peak, values[k]);
+            }
+            const int sb = peak > 0 ? std::clamp(127 + (int) std::ceil(std::log2(peak / 448.0)), 0, 254) : 0;
+            const size_t off = (size_t) m * N + n;
+            if (got[codes + off / 32] != sb) ++cpu_scales;
+            for (int k = 0; k < 32; ++k) {
+                const uint8_t want = __nv_cvt_float_to_fp8((float) (values[k] / ue8m0_d(sb)), __NV_SATFINITE, __NV_E4M3);
+                const uint8_t actual = got[off + k];
+                if (want != actual) ++cpu_codes;
+                if (std::abs((int) want - actual) > 1) ++far;
+                const double x = e4m3_d(actual) * ue8m0_d(got[codes + off / 32]);
+                const double y = e4m3_d(want) * ue8m0_d(sb);
+                cpu_abs = std::max(cpu_abs, std::abs(x - y));
+                cpu_rel = std::max(cpu_rel, std::abs(x - y) / std::max(1.0, std::abs(y)));
+            }
+        }
+    }
+    std::vector<uint8_t> row(got.begin(), got.begin() + N);
+    row.insert(row.end(), got.begin() + codes, got.begin() + codes + N / 32);
+    if (first_row.empty()) first_row = row;
+    const bool repeat = first_row == row && std::memcmp(got.data(), got.data() + codes - N, N) == 0 &&
+        std::memcmp(got.data() + codes, got.data() + got.size() - N / 32, N / 32) == 0;
+    std::printf("dense_lt %s relu2 M=%d: fused codes=%zu scales=%zu abs=%.3e rel=%.3e "
+                "CPU codes=%d scales=%d abs=%.3e rel=%.3e repeat=%d\n", label, M, code_diff, scale_diff,
+                max_abs, max_rel, cpu_codes, cpu_scales, cpu_abs, cpu_rel, repeat);
+    return repeat && code_diff == 0 && scale_diff == 0 && cpu_scales == 0 && far == 0 && cpu_codes <= 2;
+}
+
+int dense_lt_case(const char* label, int N, int K, int M, int ld_dst, uint64_t seed, bool test_cache,
+                  std::vector<uint8_t>* first_row = nullptr) {
+    const bool relu = first_row != nullptr;
+    const size_t w_bytes = (size_t) N * (size_t) (K / 128) * sizeof(block_mxfp8);
+    const size_t a_bytes = mx::act_bytes(M, K);
+    const size_t lt_bytes = mx::dense_lt_scratch_bytes(relu ? 18432 : N, K, M);
+    std::vector<uint8_t> hw(w_bytes);
+    fill_blocks(hw, seed);
+    // Exercise reserved 0xFF UE8M0 scale sanitization in the unpack kernel.
+    auto* wblk = reinterpret_cast<block_mxfp8*>(hw.data());
+    for (int s = 0; s < 4; ++s) wblk[(size_t) s * (K / 128)].d[s] = 255;
+
+    std::mt19937 rng((unsigned) (seed * 131 + 17));
+    std::normal_distribution<float> nd(0.0f, 0.5f);
+    std::vector<float> hx((size_t) M * K);
+    for (float& v : hx) v = nd(rng);
+
+    if (relu) {
+        std::copy_n(hx.begin(), K, hx.end() - K);
+        std::fill_n(hx.begin() + K, K, 0.f);
+        for (int m = 2; m < M - 1; ++m)
+            for (int k = 0; k < K; ++k) hx[m * K + k] *= std::ldexp(1.f, -(m % 6));
+    }
+    uint8_t* dw = nullptr;
+    float *dx = nullptr, *dout_ref = nullptr, *dout_lt = nullptr;
+    void *da = nullptr, *d_lt = nullptr;
+    int32_t *db = nullptr, *dblk = nullptr;
+    const int32_t hb[2] = {0, M};
+    ck(cudaMalloc(&dw, w_bytes), "malloc dw");
+    ck(cudaMemcpy(dw, hw.data(), w_bytes, cudaMemcpyHostToDevice), "copy dw");
+    ck(cudaMalloc(&dx, hx.size() * sizeof(float)), "malloc dx");
+    ck(cudaMemcpy(dx, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice), "copy dx");
+    ck(cudaMalloc(&da, a_bytes), "malloc da");
+    ck(cudaMalloc(&dout_ref, (size_t) M * ld_dst * sizeof(float)), "malloc dout_ref");
+    ck(cudaMalloc(&dout_lt, (size_t) M * ld_dst * sizeof(float)), "malloc dout_lt");
+    ck(cudaMalloc(&d_lt, lt_bytes), "malloc d_lt");
+    ck(cudaMalloc(&db, 2 * sizeof(int32_t)), "malloc db");
+    ck(cudaMalloc(&dblk, 2 * sizeof(int32_t)), "malloc dblk");
+    ck(cudaMemcpy(db, hb, 2 * sizeof(int32_t), cudaMemcpyHostToDevice), "copy db");
+
+    mx::plan_blocks(db, 1, dblk, nullptr);
+    mx::quantize_tokens(dx, M, K, K, da, nullptr);
+
+    mx::Product p{};
+    p.base = dw;
+    p.w_rows = N;
+    p.w_cols = K;
+    p.n = 1;
+    p.act = da;
+    p.act_rows = M;
+    p.bounds = db;
+    p.blk_off = dblk;
+    p.blocks = mx::max_blocks(M, 1);
+    if (relu) {
+        p.relu2_act = dout_ref;
+        p.relu2_cap = 8.0f;
+        p.relu2_rows = M;
+    } else {
+        p.dst = dout_ref;
+        p.ld_dst = ld_dst;
+    }
+    ck(cudaMemset(dout_ref, 0, (size_t) M * ld_dst * sizeof(float)), "memset ref");
+    mx::run(p, nullptr);
+
+    if (relu) p.relu2_act = dout_lt;
+    else p.dst = dout_lt;
+    p.lt_scratch = d_lt;
+    p.lt_scratch_bytes = lt_bytes;
+    ck(cudaMemset(dout_lt, 0xff, (size_t) M * ld_dst * sizeof(float)), "memset lt");
+    const bool used_lt = mx::try_run_dense_lt(p, nullptr);
+    ck(cudaDeviceSynchronize(), "dense_lt parity");
+    auto cleanup = [&] {
+        mx::invalidate_dense_lt_cache(d_lt);
+        for (void* q : {(void*) dw, (void*) dx, da, (void*) dout_ref, (void*) dout_lt, d_lt, (void*) db, (void*) dblk})
+            cudaFree(q);
+    };
+    if (!used_lt || relu) {
+        if (!used_lt) std::printf("Lt unavailable for %s M=%d\n", label, M);
+        const bool ok = used_lt && check_relu2(p, dout_ref, wblk, label, *first_row);
+        cleanup();
+        return ok ? 0 : 1;
+    }
+
+    std::vector<float> href((size_t) M * ld_dst), hlt((size_t) M * ld_dst);
+    std::vector<uint8_t> hax(a_bytes);
+    ck(cudaMemcpy(href.data(), dout_ref, href.size() * sizeof(float), cudaMemcpyDeviceToHost), "copy href");
+    ck(cudaMemcpy(hlt.data(), dout_lt, hlt.size() * sizeof(float), cudaMemcpyDeviceToHost), "copy hlt");
+    ck(cudaMemcpy(hax.data(), da, a_bytes, cudaMemcpyDeviceToHost), "copy hax");
+
+    double max_abs = 0.0, max_rel = 0.0;
+    int non_finite = 0;
+    for (int m = 0; m < M; ++m) {
+        for (int n = 0; n < N; ++n) {
+            const double r = href[(size_t) m * ld_dst + n];
+            const double g = hlt[(size_t) m * ld_dst + n];
+            if (!std::isfinite(r) || !std::isfinite(g)) {
+                ++non_finite;
+                continue;
+            }
+            const double diff = std::abs(g - r);
+            max_abs = std::max(max_abs, diff);
+            max_rel = std::max(max_rel, diff / std::max(1.0, std::abs(r)));
+        }
+    }
+
+    const size_t soff = ((size_t) M * K + 15) & ~(size_t) 15;
+    double cpu_rel = 0.0;
+    const int m_step = std::max(1, M / 16);
+    const int n_step = std::max(1, N / 32);
+    for (int m = 0; m < M; m += m_step) {
+        for (int n = 0; n < N; n += n_step) {
+            const double ref = dot_mxfp8_row(hax.data() + (size_t) m * K, hax.data() + soff + (size_t) m * (K / 32),
+                                             wblk + (size_t) n * (K / 128), K);
+            const double g = hlt[(size_t) m * ld_dst + n];
+            cpu_rel = std::max(cpu_rel, std::abs(g - ref) / std::max(1.0, std::abs(ref)));
+        }
+    }
+
+    double cache_rel = 0.0;
+    if (test_cache) {
+        for (float& v : hx) v = nd(rng);
+        ck(cudaMemcpy(dx, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice), "copy dx2");
+        mx::quantize_tokens(dx, M, K, K, da, nullptr);
+        p.dst = dout_ref;
+        p.lt_scratch = nullptr;
+        p.lt_scratch_bytes = 0;
+        mx::run(p, nullptr);
+        p.dst = dout_lt;
+        p.lt_scratch = d_lt;
+        p.lt_scratch_bytes = lt_bytes;
+        if (!mx::try_run_dense_lt(p, nullptr)) { cleanup(); return 1; }
+        ck(cudaDeviceSynchronize(), "dense_lt cache hit");
+        ck(cudaMemcpy(href.data(), dout_ref, href.size() * sizeof(float), cudaMemcpyDeviceToHost), "copy href2");
+        ck(cudaMemcpy(hlt.data(), dout_lt, hlt.size() * sizeof(float), cudaMemcpyDeviceToHost), "copy hlt2");
+        for (int m = 0; m < M; ++m)
+            for (int n = 0; n < N; ++n) {
+                const double r = href[(size_t) m * ld_dst + n];
+                const double g = hlt[(size_t) m * ld_dst + n];
+                if (!std::isfinite(g)) ++non_finite;
+                else cache_rel = std::max(cache_rel, std::abs(g - r) / std::max(1.0, std::abs(r)));
+            }
+    }
+
+    const double tol = 5e-5 * std::max(1.0, (double) K / 1536.0);
+    std::printf("dense_lt %-10s %5dx%-5d M=%-4d ld=%-5d: max_abs=%.3e max_rel=%.3e cpu_rel=%.3e%s\n", label, N, K, M,
+                ld_dst, max_abs, max_rel, cpu_rel, test_cache ? " (cache checked)" : "");
+    cleanup();
+    return (non_finite == 0 && max_rel < tol && cpu_rel < tol && cache_rel < tol) ? 0 : 1;
+}
+
+int dense_lt_parity_section() {
+    uint64_t seed = 500;
+    for (const DenseShape& s : kMistral5Dense) {
+        if (s.relu) {
+            std::vector<uint8_t> first_row;
+            for (int m : {1024, 2048})
+                if (dense_lt_case(s.name, s.N, s.K, m, s.N, seed, false, &first_row)) return 1;
+            ++seed;
+            continue;
+        }
+        if (dense_lt_case(s.name, s.N, s.K, 512, s.N, seed++, std::strcmp(s.name, "gdp_out") == 0) != 0) return 1;
+    }
+    if (dense_lt_case("gdp_in", 18432, 3072, 1024, 18432, 776, true)) return 1;
+    if (dense_lt_case("unaligned", 3072, 1536, 513, 3088, 777, false) != 0) return 1;
+    return 0;
+}
+
+void dense_lt_bench() {
+    const int M = 16384;
+    size_t max_w = 0, max_a = 0, max_out = 0, max_lt = 0;
+    for (const DenseShape& s : kMistral5Dense) {
+        max_w = std::max(max_w, (size_t) s.N * (size_t) (s.K / 128) * sizeof(block_mxfp8));
+        max_a = std::max(max_a, mx::act_bytes(M, s.K));
+        max_out = std::max(max_out, (size_t) M * (size_t) s.N * sizeof(float));
+        max_lt = std::max(max_lt, mx::dense_lt_scratch_bytes(s.N, s.K, M));
+    }
+    uint8_t* dw = nullptr;
+    void *da = nullptr, *d_lt = nullptr;
+    float* dout = nullptr;
+    int32_t *db = nullptr, *dblk = nullptr;
+    const int32_t hb[2] = {0, M};
+    ck(cudaMalloc(&dw, max_w + 64), "malloc dw");
+    ck(cudaMemset(dw, 0x70, max_w), "memset dw");
+    ck(cudaMalloc(&da, max_a), "malloc da");
+    ck(cudaMemset(da, 0x70, max_a), "memset da");
+    ck(cudaMalloc(&dout, max_out), "malloc dout");
+    ck(cudaMalloc(&d_lt, max_lt), "malloc d_lt");
+    ck(cudaMalloc(&db, 2 * sizeof(int32_t)), "malloc db");
+    ck(cudaMalloc(&dblk, 2 * sizeof(int32_t)), "malloc dblk");
+    ck(cudaMemcpy(db, hb, 2 * sizeof(int32_t), cudaMemcpyHostToDevice), "copy db");
+    mx::plan_blocks(db, 1, dblk, nullptr);
+
+    cudaEvent_t ev0, ev1;
+    cudaEventCreate(&ev0);
+    cudaEventCreate(&ev1);
+    constexpr int kIters = 10;
+    for (const DenseShape& s : kMistral5Dense) {
+        mx::Product p{};
+        p.base = dw;
+        p.w_rows = s.N;
+        p.w_cols = s.K;
+        p.n = 1;
+        p.act = da;
+        p.act_rows = M;
+        p.bounds = db;
+        p.blk_off = dblk;
+        p.blocks = mx::max_blocks(M, 1);
+        if (s.relu) {
+            p.relu2_act = dout;
+            p.relu2_rows = M;
+            p.relu2_cap = 8.0f;
+        } else {
+            p.dst = dout;
+            p.ld_dst = s.N;
+        }
+
+        const double ops = 2.0 * (double) M * (double) s.N * (double) s.K;
+        mx::run(p, nullptr);
+        cudaEventRecord(ev0);
+        for (int i = 0; i < kIters; ++i) mx::run(p, nullptr);
+        cudaEventRecord(ev1);
+        cudaEventSynchronize(ev1);
+        float ms_kern = 0.0f;
+        cudaEventElapsedTime(&ms_kern, ev0, ev1);
+        ms_kern /= (float) kIters;
+
+        p.lt_scratch = d_lt;
+        p.lt_scratch_bytes = max_lt;
+        mx::invalidate_dense_lt_cache(d_lt);
+        int heuristic = -1;
+        if (!mx::try_run_dense_lt(p, nullptr, &heuristic)) {
+            std::printf("dense %s: Lt unavailable\n", s.name);
+            continue;
+        }
+        ck(cudaDeviceSynchronize(), "warm Lt");
+        auto run_lt = [&] {
+            if (!mx::try_run_dense_lt(p, nullptr)) {
+                std::printf("Lt failed during timing for %s\n", s.name);
+                std::exit(1);
+            }
+        };
+
+        cudaEventRecord(ev0);
+        for (int i = 0; i < kIters; ++i) {
+            mx::invalidate_dense_lt_cache(d_lt);
+            run_lt();
+        }
+        cudaEventRecord(ev1);
+        ck(cudaEventSynchronize(ev1), "time cold Lt");
+        float ms_cold = 0.0f;
+        cudaEventElapsedTime(&ms_cold, ev0, ev1);
+        ms_cold /= (float) kIters;
+
+        run_lt();
+        cudaEventRecord(ev0);
+        for (int i = 0; i < kIters; ++i) run_lt();
+        cudaEventRecord(ev1);
+        ck(cudaEventSynchronize(ev1), "time hot Lt");
+        float ms_hot = 0.0f;
+        cudaEventElapsedTime(&ms_hot, ev0, ev1);
+        ms_hot /= (float) kIters;
+
+        std::printf("dense %-9s%s %5dx%-5d M=%d heuristic=#%d: kern=%7.1f us (%5.1f TOP/s) | lt_cold=%7.1f us (%5.1f TOP/s, %.2fx) | "
+                    "lt_hot=%7.1f us (%5.1f TOP/s, %.2fx)\n",
+                    s.name, s.relu ? " relu2" : "", s.N, s.K, M, heuristic, ms_kern * 1e3, ops / (ms_kern * 1e9), ms_cold * 1e3, ops / (ms_cold * 1e9),
+                    ms_kern / ms_cold, ms_hot * 1e3, ops / (ms_hot * 1e9), ms_kern / ms_hot);
+    }
+    mx::invalidate_dense_lt_cache(d_lt);
+    cudaEventDestroy(ev0);
+    cudaEventDestroy(ev1);
+    for (void* q : {(void*) dw, da, (void*) dout, d_lt, (void*) db, (void*) dblk}) cudaFree(q);
+    mxfp4_bench();
 }
 }  // namespace
 
@@ -352,7 +746,7 @@ int main(int argc, char** argv) {
             mx::quantize_f16(dh16, pairs, F, F, da_h, nullptr);
             mx::run(dn, nullptr);
         });
-        mxfp4_bench();
+        dense_lt_bench();
         return 0;
     }
 
@@ -474,6 +868,10 @@ int main(int argc, char** argv) {
     // Five slices per row cycle the row starts through all four offsets inside a 16-byte segment.
     if (mxfp4_section(512) != 0 || mxfp4_section(640) != 0) {
         std::printf("FAIL MXFP4 weights!\n");
+        return 1;
+    }
+    if (dense_lt_parity_section() != 0) {
+        std::printf("FAIL dense cuBLASLt parity!\n");
         return 1;
     }
     mxfp4_bench();

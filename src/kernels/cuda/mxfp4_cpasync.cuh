@@ -32,6 +32,52 @@ __device__ __forceinline__ void mxfp4_cp_async_wait() {
     asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory");
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+__device__ __forceinline__ unsigned mxfp4_smem_u32(const void* p) {
+    return static_cast<unsigned>(__cvta_generic_to_shared(p));
+}
+
+__device__ __forceinline__ uint64_t mxfp4_evict_first_policy() {
+    uint64_t p;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
+    return p;
+}
+
+__device__ __forceinline__ void mxfp4_mb_init(uint64_t* b) {
+    asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;\n"
+                 "fence.proxy.async.shared::cta;"
+                 ::"r"(mxfp4_smem_u32(b)) : "memory");
+}
+
+__device__ __forceinline__ void mxfp4_mb_arrive_expect_tx(uint64_t* b, uint32_t bytes) {
+    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
+                 ::"r"(mxfp4_smem_u32(b)), "r"(bytes) : "memory");
+}
+
+// The issuing thread waits, then the CTA synchronizes before reading the staged weights.
+__device__ __forceinline__ void mxfp4_mb_wait(uint64_t* b, uint32_t phase) {
+    asm volatile("{\n.reg .pred done;\nwait_%=:\n"
+                 "mbarrier.try_wait.parity.shared::cta.b64 done, [%0], %1, %2;\n"
+                 "@done bra end_%=;\nbra wait_%=;\nend_%=:\n}\n"
+                 ::"r"(mxfp4_smem_u32(b)), "r"(phase), "r"(0x989680u) : "memory");
+}
+
+__device__ __forceinline__ void mxfp4_fence_proxy_async() {
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+}
+
+__device__ __forceinline__ void mxfp4_bulk_g2s(void* dst, const void* src, uint32_t bytes, uint64_t* b,
+                                               bool evict_first, uint64_t pol) {
+    if (evict_first) {
+        asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1], %2, [%3], %4;"
+                     ::"r"(mxfp4_smem_u32(dst)), "l"(src), "r"(bytes), "r"(mxfp4_smem_u32(b)), "l"(pol) : "memory");
+    } else {
+        asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
+                     ::"r"(mxfp4_smem_u32(dst)), "l"(src), "r"(bytes), "r"(mxfp4_smem_u32(b)) : "memory");
+    }
+}
+#endif
+
 struct Mxfp4Q8Half {
     int q0, q1, q4, q5;
     float d;
@@ -145,7 +191,6 @@ __device__ __forceinline__ void mxfp4_gu_cpasync_stage(int bx, int by, int gy, i
                                                        const block_q8_1* __restrict__ xq, NativeExpertLayout L,
                                                        float* __restrict__ gate, float* __restrict__ up) {
     const int ng = *n_groups;
-    if (ng <= gy) pdl_launch_dependents();
     if (by >= ng) return;
     const int row0 = 2 * (bx * GU_ROWS + warp);
     if (row0 >= 2 * L.n_ff) return;
@@ -157,6 +202,7 @@ __device__ __forceinline__ void mxfp4_gu_cpasync_stage(int bx, int by, int gy, i
     uint8_t* sw_w = sw + warp * 1088;
     float* dst = is_up ? up : gate;
     for (int g = by; g < ng; g += gy) {
+        if (g + gy >= ng) pdl_launch_dependents();
         const uint8_t* wr0 = reinterpret_cast<const uint8_t*>(grp_ptr[g]) + w_off;
         const uint8_t* wr1 = wr0 + L.gu_row;
         const int e0 = grp_start[g], e1 = grp_start[g + 1];
@@ -368,7 +414,6 @@ __global__ void __launch_bounds__(256) native_gu_mxfp4_pair24_kernel(
     __shared__ alignas(16) uint8_t sw[GU_ROWS * 816];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int ng = *n_groups;
-    if (ng <= (int) gridDim.y) pdl_launch_dependents();   // one pass of groups, as native_gu_multi_kernel<.., KC>
     if ((int) blockIdx.y >= ng) return;
     const int row0 = 2 * ((int) blockIdx.x * GU_ROWS + warp);
     if (row0 >= 2 * L.n_ff) return;
@@ -379,6 +424,7 @@ __global__ void __launch_bounds__(256) native_gu_mxfp4_pair24_kernel(
     uint8_t* sw_w = sw + warp * 816;
     float* dst = is_up ? up : gate;
     for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+        if (g + (int) gridDim.y >= ng) pdl_launch_dependents();
         __syncwarp();
         mxfp4_pair24_copy(reinterpret_cast<const uint8_t*>(grp_ptr[g]) + w_off, sw_w, lane);
         mxfp4_cp_async_commit();

@@ -484,6 +484,7 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
                               (cap_groups >= 4 || cap_entries >= 4 * cap_groups);
     int64_t gy = (v1 || grid_groups <= 0 || grid_groups > cap_groups) ? cap_groups : grid_groups;
     if (chain && grid_groups <= 0 && g_dec_gy > 0 && gy > g_dec_gy) gy = g_dec_gy;
+    const unsigned staged_gy = (unsigned) std::min<int64_t>(gy, 65535);
     // a gateless expert's up rows run through the gate/up kernels as two halves: rows [0, n_ff / 2) as the "gate", the
     // rest as the "up"
     NativeExpertLayout Lh = L;
@@ -499,6 +500,7 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
         basalt::log::error("basalt", "native_expert_grouped: a gateless expert needs one type and n_ff %% 64 == 0");
         std::exit(1);
     }
+    bool fused_relu2 = false;
     if (L.up_type != L.gu_type) {   // a mixed layer: the gu2 rows only
         if (v1 || !g_gu2 || g_old_kernels || !gu2_usable(L)) {
             basalt::log::error("basalt", "native_expert_grouped: gate %d / up %d rows need the default kernels",
@@ -513,6 +515,10 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
 #undef GU_MIX_CASE
             default: basalt::log::error("basalt", "native_expert_grouped: gate %d / up %d", L.gu_type, L.up_type); std::exit(1);
         }
+    } else if (ACT == Act::Relu2 && g_exp_phase == 0 && !v1 && !g_old_kernels && mxfp4_gu_staged_relu2_usable(Lg)) {
+        const dim3 g4((unsigned) ((2 * Lg.n_ff + 31) / 32), staged_gy);
+        native_gu_staged_kernel<true><<<g4, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, Lg, nullptr, nullptr, hq);
+        fused_relu2 = true;
     } else if (ACT != Act::Relu2 && sm90 && !v1 && !g_old_kernels && L.gu_type == 40 && cap_entries >= kStreamWide &&
                cap_groups <= kNvMaxGroups && L.n_embd == 2304 && L.n_ff % 16 == 0) {
         launch_gu_stream<40, 2>(s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
@@ -521,7 +527,7 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
         gu_stream<46>(cap_entries, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);   // every row count: its bits
     } else
     switch (L.gu_type) {
-#define GU_CASE(T) case T: launch_gu<T>(ggu, s, grp_ptr, grp_start, n_groups, ent_tok, X, Lg, gate, up, !v1, gu_rows2_on() && cap_entries <= 16, mxfp4_cpasync); break;
+#define GU_CASE(T) case T: launch_gu<T>(ggu, staged_gy, s, grp_ptr, grp_start, n_groups, ent_tok, X, Lg, gate, up, !v1, gu_rows2_on() && cap_entries <= 16, mxfp4_cpasync); break;
         GU_FMTS(GU_CASE)
 #undef GU_CASE
         default: basalt::log::error("basalt", "native_expert_grouped: gate/up type %d", L.gu_type); std::exit(1);
@@ -534,6 +540,7 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     }
     const long long nh = (long long) cap_entries * (ACT == Act::Gelu ? n_ffk : L.n_ff);
     const bool sw_v1 = v1;
+    if (!fused_relu2) {
     if constexpr (ACT == Act::Relu2) {
         if (chain)
             launch_dependent(relu2_q8_1_entries_kernel<true>, dim3((unsigned) ((nh + 255) / 256)), s, (const float*) gate,
@@ -575,6 +582,7 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     }
     check("native_expert_grouped/swiglu");
     }
+    }
     if (g_exp_phase == 1) return;
     const int d_rows = (!g_old_kernels && L.n_ff == 640) ? (kDown40Type(L.d_type) ? 32 : (L.d_type == 42 ? 16 : 8)) : 8;
     const dim3 gd((unsigned) ((L.n_embd + d_rows - 1) / d_rows), (unsigned) gy);
@@ -585,7 +593,7 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     } else if (sm90 && !v1 && !g_old_kernels && L.d_type == 46 && cap_groups <= kNvMaxGroups && L.n_ff == 1152 && L.n_embd % 16 == 0) {
         down_stream<46>(cap_entries, s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);   // every row count: its bits
     } else switch (L.d_type) {
-#define DOWN_CASE(T) case T: launch_down<T>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, chain, mxfp4_cpasync); break;
+#define DOWN_CASE(T) case T: launch_down<T>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, chain, mxfp4_cpasync, staged_gy); break;
         D_FMTS(DOWN_CASE)
 #undef DOWN_CASE
         default: basalt::log::error("basalt", "native_expert_grouped: down type %d", L.d_type); std::exit(1);

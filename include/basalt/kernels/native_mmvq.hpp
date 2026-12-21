@@ -170,6 +170,11 @@ void native_iq4_nl_mmvq(const void* weights, const void* x_q8_1, float* y,
 /// times d_x d_w into fp32, in one fixed order (src/kernels/cuda/native_mmvq_mx.cu). n_out a multiple of 16, any ncols;
 /// every column bitwise equal to a single-column call.
 void native_mxfp8_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
+/// MXFP8 MMVQ fused with squared clamped ReLU (relu(cap * tanh(u / cap))^2) quantized directly to Q8_1 blocks in
+/// `y_q8_1` (disjoint from `x_q8_1`). Bitwise identical to native_mxfp8_mmvq followed by relu2_q8_1.
+/// Requires n_in a positive multiple of 128, n_out a positive multiple of 32, ncols > 0, cap > 0.
+void native_mxfp8_mmvq_relu2_q8_1(const void* weights, const void* x_q8_1, void* y_q8_1, int n_in, int n_out,
+                                  int ncols, float cap, void* stream);
 /// Two equal-shape MXFP8 matrices sharing one Q8_1 activation buffer in one launch: each output is bitwise equal to its
 /// own native_mxfp8_mmvq call.
 void native_mxfp8_mmvq_pair(const void* weights0, const void* weights1, const void* x_q8_1, float* y0, float* y1,

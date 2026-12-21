@@ -1,9 +1,6 @@
-// src/models/mistral5/kernels/sdsa_parity.cpp - full-envelope parity and batched microbenches for Mistral 5 sparse MQA
-// attention (chunked decode, whole-row prompt, fused Q8_1 merge, row_kv tables), decode indexer scores, and 3-pass
-// radix top-k.
+// Parity and microbenches for Mistral 5 sparse attention, indexer scores, and radix top-k.
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
-
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -19,9 +16,7 @@
 
 namespace {
 using namespace basalt::models::mistral5;
-
 int g_fail = 0;
-
 void expect(bool ok, const char* what) {
     if (!ok) {
         std::printf("FAIL: %s\n", what);
@@ -248,7 +243,6 @@ void test_idx_scores_depth(cudaStream_t st, bool bench) {
     cudaEvent_t ev0 = nullptr, ev1 = nullptr;
     ck(cudaEventCreate(&ev0), "ev0");
     ck(cudaEventCreate(&ev1), "ev1");
-
     for (const Case& cs_case : cases) {
         const int64_t depth = cs_case.depth;
         std::vector<uint64_t> wide_row_hash;
@@ -505,7 +499,6 @@ void test_attend_and_q8_parity(cudaStream_t st) {
     const int64_t n_keys = 4096;
     const float scale = 1.0f / std::sqrt((float) kSdsaHeadDim);
     const int64_t ld_q = (int64_t) kHeads * kSdsaHeadDim + 2 * kSdsaHeadDim;
-
     auto k_in = rnd((size_t) n_keys * kSdsaHeadDim, -3.f, 3.f, 301);
     auto v_in = rnd((size_t) n_keys * kSdsaHeadDim, -3.f, 3.f, 302);
     auto k_in2 = rnd((size_t) n_keys * kSdsaHeadDim, -2.f, 2.f, 305);
@@ -513,7 +506,6 @@ void test_attend_and_q8_parity(cudaStream_t st) {
     auto q_in = rnd((size_t) 16 * ld_q, -1.5f, 1.5f, 303);
     std::vector<int32_t> all_pos((size_t) n_keys);
     std::iota(all_pos.begin(), all_pos.end(), 0);
-
     std::vector<int32_t> sel_h((size_t) 16 * kTop);
     for (int r = 0; r < 16; ++r) {
         for (int i = 0; i < kTop; ++i) sel_h[(size_t) r * kTop + i] = (int32_t) ((i * 2 + r) % n_keys);
@@ -528,7 +520,6 @@ void test_attend_and_q8_parity(cudaStream_t st) {
     const size_t q8_bytes = basalt::kernels::native_q8_1_bytes(kHeads * kSdsaHeadDim, 16);
     void *d_scr = zeros<uint8_t>(attn_scratch_bytes(16, kHeads, kTop, n_keys)),
          *d_q8_fused = zeros<uint8_t>(q8_bytes), *d_q8_ref = zeros<uint8_t>(q8_bytes);
-
     for (KvFmt fmt : {KvFmt::Fp8, KvFmt::Int8, KvFmt::Bf16}) {
         SdsaCache cache{};
         cache.fmt = fmt;
@@ -884,24 +875,27 @@ void run_microbenches(cudaStream_t st) {
 }
 
 void test_idx_scores_topk_tiled_parity(cudaStream_t st, bool do_bench) {
-    constexpr int kH = 4, kTop = 2048, kR = 33;
-    constexpr int64_t kMax = 200000, kPooled = 720;
+    constexpr int kH = 4, kTop = 2048, kR = 33, kBR = 512, kMax = 200000;
+    constexpr size_t kPooled = 6544;
+    constexpr int64_t kScoreCap = (int64_t) 1 << 24;
     std::mt19937 g(911);
-    std::vector<uint8_t> packed((size_t) kMax * kIdxRowBytes), pooled((size_t) kMax * kPooled, 0);
+    std::vector<uint8_t> packed((size_t) kMax * kIdxRowBytes);
     for (int64_t k = 0; k < kMax; ++k) {
         uint8_t* row = packed.data() + (size_t) k * kIdxRowBytes;
         for (int d = 0; d < kIdxDim; ++d) { uint8_t c = (uint8_t) g(); row[d] = (c & 0x7F) == 0x7F ? (c ^ 1) : c; }
         const float s = std::ldexp(1.0f, (int) (g() % 8) - 4);
         std::memcpy(row + kIdxDim, &s, 4);
-        std::memcpy(pooled.data() + (size_t) k * kPooled, row, kIdxRowBytes);
     }
-    std::vector<uint8_t> q8_h((size_t) kR * kH * kIdxDim);
+    std::vector<uint8_t> q8_h((size_t) kBR * kH * kIdxDim);
     for (uint8_t& c : q8_h) { c = (uint8_t) g(); if ((c & 0x7F) == 0x7F) c ^= 1; }
-    SdsaCache c_pk{nullptr, dev(packed), KvFmt::Fp8, 0}, c_pl{nullptr, dev(pooled), KvFmt::Fp8, kPooled};
+    SdsaCache c_pk{nullptr, dev(packed), KvFmt::Fp8, 0}, c_pl{nullptr, nullptr, KvFmt::Fp8, kPooled};
+    ck(cudaMalloc(&c_pl.idx, kMax * kPooled), "malloc pooled keys");
+    ck(cudaMemcpy2D(c_pl.idx, kPooled, packed.data(), kIdxRowBytes, kIdxRowBytes, kMax, cudaMemcpyHostToDevice),
+       "copy pooled keys");
     uint8_t* d_q8 = dev(q8_h);
-    float *d_qw = dev(rnd((size_t) kR * kH, 0.1f, 1.f, 912)), *d_sc = zeros<float>((size_t) kR * kMax);
-    int32_t *d_ref = zeros<int32_t>((size_t) kR * kTop), *d_got = zeros<int32_t>((size_t) kR * kTop);
-    void* d_scr = zeros<uint8_t>(std::max<size_t>(idx_topk_scratch_bytes(kR, kTop, kMax), 256));
+    float *d_qw = dev(rnd((size_t) kBR * kH, 0.1f, 1.f, 912)), *d_sc = zeros<float>(kScoreCap);
+    int32_t *d_ref = zeros<int32_t>((size_t) kR * kTop), *d_got = zeros<int32_t>((size_t) kBR * kTop);
+    void* d_scr = zeros<uint8_t>(idx_topk_scratch_bytes(kBR, kTop, kMax));
     for (const int64_t kb : {16385, 65536, 131072, 200000}) {
         std::vector<int32_t> pos_h((size_t) kR);
         for (int r = 0; r < kR; ++r)
@@ -927,45 +921,62 @@ void test_idx_scores_topk_tiled_parity(cudaStream_t st, bool do_bench) {
         }
         cudaFree(d_pos);
     }
-    for (void* p : {(void*) c_pk.idx, (void*) d_q8, (void*) d_qw, (void*) d_sc, (void*) d_ref, (void*) d_got, d_scr})
-        cudaFree(p);
+    std::vector<int32_t> bpos_h(kBR);
+    std::iota(bpos_h.begin(), bpos_h.end(), kMax - kBR);
+    auto* d_pos = dev(bpos_h);
+    auto* codes = zeros<uint8_t>((size_t) (kMax + kIdxScoreChunkKeys) * kIdxRowBytes);
+    const auto gather = [&](int n) {
+        auto* scales = reinterpret_cast<float*>(codes + (size_t) n * kIdxDim);
+        idx_gather_keys_e4m3(c_pl.idx, kPooled, 0, n, codes, scales, st, d_pos + kBR - 1);
+        return IdxPlanarKeys{codes, scales, 0, n};
+    };
+    const auto run = [&](IdxPlanarKeys planar, int64_t cap) {
+        idx_scores_topk_e4m3(d_q8, d_qw, d_pos, kBR, kH, kTop, c_pl, kMax, d_sc, cap, d_got, d_scr, st, planar);
+    };
+    constexpr int64_t parity_cap = (int64_t) kBR * 3 * kIdxScoreChunkKeys;
+    run({}, parity_cap);
+    ck(cudaStreamSynchronize(st), "pooled top-k");
+    const auto ref = host(d_got, (size_t) kBR * kTop);
+    constexpr int tail_keys = kMax - kBR + 1 - (kMax / kIdxScoreChunkKeys) * kIdxScoreChunkKeys;
+    const auto tail_ref = host(d_sc, tail_keys);
+    for (int n : {kMax + kIdxScoreChunkKeys, 131072}) {
+        run(gather(n), parity_cap);
+        ck(cudaStreamSynchronize(st), "planar top-k");
+        const auto got = host(d_got, ref.size());
+        expect(std::memcmp(got.data(), ref.data(), ref.size() * sizeof(int32_t)) == 0,
+               n >= kMax ? "full planar keys with padded bound: top-k bit-exact" : "planar prefix and strided tail: top-k bit-exact");
+        if (n >= kMax)
+            expect(std::memcmp(host(d_sc, tail_keys).data(), tail_ref.data(), tail_keys * sizeof(float)) == 0,
+                   "full planar keys: last score tile bit-exact");
+    }
     if (do_bench) {
-        constexpr int kBR = 512, kOldPass = 83, kIters = 20;
-        constexpr int64_t kScoreCap = (int64_t) 1 << 24;
-        std::vector<uint8_t> bq8_h((size_t) kBR * kH * kIdxDim);
-        for (uint8_t& c : bq8_h) { c = (uint8_t) g(); if ((c & 0x7F) == 0x7F) c ^= 1; }
-        std::vector<int32_t> bpos_h((size_t) kBR);
-        for (int r = 0; r < kBR; ++r) bpos_h[(size_t) r] = (int32_t) (kMax - kBR + r);
-        uint8_t* d_bq8 = dev(bq8_h);
-        float *d_bqw = dev(rnd((size_t) kBR * kH, 0.1f, 1.f, 913)), *d_bsc = zeros<float>((size_t) kScoreCap);
-        int32_t *d_bpos = dev(bpos_h), *d_bsel = zeros<int32_t>((size_t) kBR * kTop);
-        void* d_bscr = zeros<uint8_t>(std::max<size_t>(idx_topk_scratch_bytes(kBR, kTop, kMax), 256));
+        constexpr int kOldPass = 83, kIters = 20;
         const double old_ms = bench_ms(st, 3, kIters, [&] {
             for (int r0 = 0; r0 < kBR; r0 += kOldPass) {
                 const int n = std::min(kOldPass, kBR - r0);
-                idx_scores_e4m3(d_bq8 + (size_t) r0 * kH * kIdxDim, d_bqw + (size_t) r0 * kH, d_bpos + r0, n, kH, kTop,
-                                c_pl, kMax, d_bsc, kMax, st);
-                idx_topk(d_bsc, kMax, d_bpos + r0, n, kTop, kMax, d_bsel + (size_t) r0 * kTop, d_bscr, st);
+                idx_scores_e4m3(d_q8 + (size_t) r0 * kH * kIdxDim, d_qw + (size_t) r0 * kH, d_pos + r0, n, kH, kTop,
+                                c_pl, kMax, d_sc, kMax, st);
+                idx_topk(d_sc, kMax, d_pos + r0, n, kTop, kMax, d_got + (size_t) r0 * kTop, d_scr, st);
             }
         });
-        const double new_ms = bench_ms(st, 3, kIters, [&] {
-            idx_scores_topk_e4m3(d_bq8, d_bqw, d_bpos, kBR, kH, kTop, c_pl, kMax, d_bsc, kScoreCap, d_bsel, d_bscr, st);
-        });
+        const double new_ms = bench_ms(st, 3, kIters, [&] { run({}, kScoreCap); });
+        const double planar_ms = bench_ms(st, 3, kIters, [&] { run(gather(kMax), kScoreCap); });
+        const double gather_us = 1000 * bench_ms(st, 3, kIters, [&] { gather(kMax); });
+        std::printf("BENCH idx_gather_keys_e4m3 depth=200000 %.2f us (%.1f GB/s useful bytes)\n",
+                    gather_us, 2.0 * kMax * kIdxRowBytes / (1000 * gather_us));
         std::printf("BENCH idx_scores+topk old pass=83 rows=512 depth=200000 pooled  %7.3f ms/512rows\n", old_ms);
-        std::printf("BENCH idx_scores_topk_e4m3 max_g=4 rows=512 depth=200000 pooled %7.3f ms/512rows  (%.2fx)\n",
-                    new_ms, old_ms / new_ms);
-        for (void* p : {(void*) d_bq8, (void*) d_bqw, (void*) d_bsc, (void*) d_bpos, (void*) d_bsel, d_bscr}) cudaFree(p);
+        std::printf("BENCH idx_scores_topk_e4m3 rows=512 depth=200000 pooled (stride=6544) %.2f us"
+                    " gather + planar %.2f us (%.2fx)\n", new_ms * 1000, planar_ms * 1000, new_ms / planar_ms);
     }
-    cudaFree(c_pl.idx);
+    for (void* p : {(void*) c_pk.idx, (void*) c_pl.idx, (void*) d_q8, (void*) d_qw, (void*) d_sc, (void*) d_ref,
+                    (void*) d_got, d_scr, (void*) d_pos, (void*) codes}) cudaFree(p);
 }
 
 }  // namespace
-
 int main(int argc, char** argv) {
     bool do_bench = false;
     for (int i = 1; i < argc; ++i)
         if (std::strcmp(argv[i], "--bench") == 0) do_bench = true;
-
     cudaStream_t st = nullptr;
     ck(cudaStreamCreate(&st), "cudaStreamCreate");
     test_idx_scores_parity(st);
@@ -979,7 +990,6 @@ int main(int argc, char** argv) {
         bench_idx_topk_depth(st);
     }
     ck(cudaStreamDestroy(st), "cudaStreamDestroy");
-
     if (g_fail > 0) {
         std::printf("mistral5_sdsa_parity: %d FAILED\n", g_fail);
         return 1;

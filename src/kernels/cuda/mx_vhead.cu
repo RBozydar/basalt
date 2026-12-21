@@ -213,7 +213,7 @@ __global__ void __launch_bounds__(v_warps(N_IN) * WARP) mx_vscore_kernel(const u
     constexpr int THREADS = WARPS * WARP;
     static_assert(WARPS * QPW == VQ && WARPS >= 4, "exact quad split and >= 128 threads for 8 output columns");
     __shared__ float4 xf[XBLK][4];
-    __shared__ float red[WARPS][16][9];
+    __shared__ float red[2][WARPS][16][9];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
     const int n_tiles = n_out / 16;
     int tile = blockIdx.x;
@@ -258,7 +258,7 @@ __global__ void __launch_bounds__(v_warps(N_IN) * WARP) mx_vscore_kernel(const u
     __syncthreads();
     const int orow = tid & 15, ocol = tid >> 4;
     const int chunk = max(1, n_tiles / VTARGET);
-    int sub = 0;
+    int sub = 0, cur = 0;
     float vmax = __int_as_float(0xff800000);
     for (; tile < n_tiles; tile += gridDim.x) {
         const int nt = tile + gridDim.x;
@@ -290,19 +290,19 @@ __global__ void __launch_bounds__(v_warps(N_IN) * WARP) mx_vscore_kernel(const u
                 acc[3] += s2.y * fmaf(f.y, (float) c[3], f.w);
             }
         }
-        red[warp][g][2 * t] = acc[0];
-        red[warp][g][2 * t + 1] = acc[1];
-        red[warp][g + 8][2 * t] = acc[2];
-        red[warp][g + 8][2 * t + 1] = acc[3];
+        red[cur][warp][g][2 * t] = acc[0];
+        red[cur][warp][g][2 * t + 1] = acc[1];
+        red[cur][warp][g + 8][2 * t] = acc[2];
+        red[cur][warp][g + 8][2 * t + 1] = acc[3];
         __syncthreads();
         if (ocol < NC) {
-            float v = red[0][orow][ocol];
+            float v = red[cur][0][orow][ocol];
 #pragma unroll
-            for (int w = 1; w < WARPS; ++w) v += red[w][orow][ocol];
+            for (int w = 1; w < WARPS; ++w) v += red[cur][w][orow][ocol];
             y[(size_t) ocol * n_out + (size_t) tile * 16 + orow] = v;
             vmax = fmaxf(vmax, v);
         }
-        __syncthreads();
+        cur ^= 1;
 #pragma unroll
         for (int j = 0; j < QPW; ++j) { cw[j] = nw[j]; cs[j] = ns[j]; }
         if (++sub == chunk) {
@@ -388,7 +388,7 @@ __global__ void __launch_bounds__(v_warps(N_IN) * WARP) mx_vscore_wide_kernel(co
     constexpr int GPW = v_gpw(N_IN);
     constexpr int THREADS = WARPS * WARP;
     extern __shared__ __align__(16) uint2 xf_dyn[];
-    __shared__ float red[WARPS][16][9];
+    __shared__ float red[2][WARPS][16][9];
     __shared__ float vmax_s[kMxVheadMaxCols][16];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
     const int n_tiles = n_out / 16;
@@ -426,7 +426,7 @@ __global__ void __launch_bounds__(v_warps(N_IN) * WARP) mx_vscore_wide_kernel(co
     }
     __syncthreads();
     const int chunk = max(1, n_tiles / VTARGET);
-    int sub = 0;
+    int sub = 0, cur = 0;
     for (; tile < n_tiles; tile += gridDim.x) {
         const int nt = tile + gridDim.x;
         uint4 nw[QPW], ns[QPW];
@@ -473,19 +473,19 @@ __global__ void __launch_bounds__(v_warps(N_IN) * WARP) mx_vscore_wide_kernel(co
                     acc[3] += s2.y * fmaf(fy, (float) c[3], fw);
                 }
             }
-            red[warp][g][2 * t] = acc[0];
-            red[warp][g][2 * t + 1] = acc[1];
-            red[warp][g + 8][2 * t] = acc[2];
-            red[warp][g + 8][2 * t + 1] = acc[3];
+            red[cur][warp][g][2 * t] = acc[0];
+            red[cur][warp][g][2 * t + 1] = acc[1];
+            red[cur][warp][g + 8][2 * t] = acc[2];
+            red[cur][warp][g + 8][2 * t + 1] = acc[3];
             __syncthreads();
             if (ocol < 8 && c0 + ocol < ncols) {
-                float v = red[0][orow][ocol];
+                float v = red[cur][0][orow][ocol];
 #pragma unroll
-                for (int w = 1; w < WARPS; ++w) v += red[w][orow][ocol];
+                for (int w = 1; w < WARPS; ++w) v += red[cur][w][orow][ocol];
                 y[(size_t) (c0 + ocol) * n_out + (size_t) tile * 16 + orow] = v;
                 vmax_s[c0 + ocol][orow] = fmaxf(vmax_s[c0 + ocol][orow], v);
             }
-            __syncthreads();
+            cur ^= 1;
         }
 #pragma unroll
         for (int j = 0; j < QPW; ++j) { cw[j] = nw[j]; cs[j] = ns[j]; }
@@ -617,7 +617,7 @@ constexpr size_t vscore_wide_smem(int ncols) {
     return (size_t) ((ncols + 7) / 8) * (size_t) v_xblk(N_IN) * 4 * sizeof(uint2);
 }
 static_assert(vscore_wide_smem<4096>(kMxVheadMaxCols) +
-                  sizeof(float) * (v_warps(4096) * 16 * 9 + kMxVheadMaxCols * 16) + 64 <=
+                  sizeof(float) * (2 * v_warps(4096) * 16 * 9 + kMxVheadMaxCols * 16) + 64 <=
                   99u * 1024u,
               "max wide-score total smem must fit within sm_120's 99 KiB opt-in limit");
 

@@ -174,6 +174,36 @@ uint64_t PromptPath::reserve_bytes(const Geometry& g, int64_t context) {
 
 uint64_t PromptPath::work_bytes(int rows) const { return buffer_bytes_for(m_.geo(), m_.context(), rows, true); }
 
+size_t PromptPath::dense_lt_bytes(int rows) const {
+    if (rows < 512) return 0;
+    size_t need = 0;
+    auto consider = [&](const Mx8& m) {
+        if (m.w && m.rows >= 512 && m.K >= 128 && m.rows % 128 == 0 && m.K % 128 == 0)
+            need = std::max(need, mx::dense_lt_scratch_bytes(m.rows, m.K, rows));
+    };
+    for (const BlockWeights& bw : m_.blocks()) {
+        if (bw.b.kind == Kind::Gdp) {
+            consider(bw.gdp.in);
+            consider(bw.gdp.out);
+        } else if (bw.b.kind == Kind::Sdsa) {
+            consider(bw.sdsa.qkv);
+            consider(bw.sdsa.out);
+            consider(bw.sdsa.idx_q);
+        } else if (bw.b.kind == Kind::Mlp) {
+            consider(bw.down);
+        }
+        if (bw.b.moe >= 0) consider(bw.moe.sh_down);
+    }
+    if (const MtpWeights* mtp = m_.mtp()) {
+        consider(mtp->eh);
+        consider(mtp->sdsa.qkv);
+        consider(mtp->sdsa.out);
+        consider(mtp->sdsa.idx_q);
+        consider(mtp->moe.sh_down);
+    }
+    return need;
+}
+
 void* PromptBuffers::take(size_t bytes, bool& ok) {
     if (!ok) return nullptr;
     const size_t n = (std::max<size_t>(bytes, 16) + 255) & ~size_t(255);
@@ -237,9 +267,18 @@ cudaError_t PromptPath::alloc_all() {
     return cudaMemsetAsync(staging_[1], 0, bank_b, copy_);
 }
 
+void PromptPath::invalidate_lt_cache() const {
+    if (lt_scratch_) mx::invalidate_dense_lt_cache(lt_scratch_);
+}
+
 void PromptPath::free_all() {
     // No transfer may outlive the scratch it uses, including the initial clear on an error path.
     if (copy_) cudaStreamSynchronize(copy_);
+    if (lt_scratch_) {
+        invalidate_lt_cache();
+        lt_scratch_ = nullptr;
+        lt_scratch_bytes_ = 0;
+    }
     for (void* p : bufs_.owned) cudaFree(p);
     bufs_.owned.clear();
     bufs_.base = nullptr;
@@ -468,6 +507,32 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     if (pass_cap() > 1)
         basalt::log::info("basalt mistral5", "prompt path: passes of %d chunks of %d rows (the experts off the card copied in once a "
                           "pass)", pass_cap(), rows_);
+    // Optional transient scratch for dense MXFP8 cuBLASLt: taken only when it fits without shrinking rows_ or pass_cap().
+    const size_t lt_need = dense_lt_bytes(rows_);
+    if (lt_need > 0) {
+        size_t free_now = 0, total_now = 0;
+        const bool have_mem = core::gpu_mem_info(&free_now, &total_now) == cudaSuccess;
+        if (!have_mem) (void) cudaGetLastError();
+        if (have_mem && free_now >= tier->free_floor() + lt_need + 64 * kMiB) {
+            bool ok = true;
+            void* p = core::device_take(bufs_.owned, lt_need, ok);
+            if (ok && p) {
+                lt_scratch_ = p;
+                lt_scratch_bytes_ = lt_need;
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+        const size_t lt_aligned = (lt_need + 255) & ~size_t(255);
+        if (!lt_scratch_ && bufs_.left >= lt_aligned) {
+            bool ok = true;
+            void* p = bufs_.take(lt_need, ok);
+            if (ok && p) {
+                lt_scratch_ = p;
+                lt_scratch_bytes_ = lt_need;
+            }
+        }
+    }
     bk::NativeExpertLayout L = bk::native_expert_layout(kTypeMxfp4, kTypeMxfp4, g.n_latent, g.n_ff_exp);
     bk::native_expert_gateless(L, g.clamp);
     const uint64_t untouched = bufs_.left;
@@ -550,7 +615,7 @@ bool PromptPath::end(cudaStream_t st, std::string& err) {
 uint64_t PromptPath::held_bytes() const {
     if (!began_) return 0;
     const uint64_t extra = pass_streams_.size() > 1 ? (uint64_t) (pass_streams_.size() - 1) * rows_ * pass_row_bytes(m_.geo()) : 0;
-    return work_bytes(rows_) + extra + (has_staging() ? staging_bytes() : 0);
+    return work_bytes(rows_) + extra + (has_staging() ? staging_bytes() : 0) + lt_scratch_bytes_;
 }
 
 bool PromptPath::restore_tier(cudaStream_t st, std::string& err) {
@@ -702,6 +767,8 @@ mx::Product PromptPath::one(const Mx8& m, const void* act, int rows) const {
     p.bounds = bounds1_;
     p.blk_off = blk1_;
     p.blocks = mx::max_blocks(rows, 1);
+    p.lt_scratch = lt_scratch_;
+    p.lt_scratch_bytes = lt_scratch_bytes_;
     return p;
 }
 

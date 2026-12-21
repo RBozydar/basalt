@@ -216,13 +216,31 @@ __device__ __forceinline__ void mma_e4m3(float (&c)[4], const uint32_t (&a)[4], 
                    "h"(z));
 }
 
-// ---- indexer scores ---------------------------------------------------------------------------------------------------
 constexpr int kIdxHeads = 4;
 constexpr int kScoreKeys = 64, kScoreWarps = 8, kScoreRows = kScoreWarps * 16 / kIdxHeads;
 constexpr int kKeyWords = kIdxDim / 4 + 1;
 constexpr int kKeyVecs = kIdxDim / 16;   // 8 uint4s (128 bytes) per key
+static_assert(kTopChunkKeys == kIdxScoreChunkKeys);
 template <int kKeys, int kThreads>
 constexpr int kKeyTileLoads = (kKeys * kKeyWords + kThreads - 1) / kThreads;
+__device__ void idx_gather_keys_e4m3_stage(const uint8_t* idx, int64_t cs, int n, uint4* codes, float* scales,
+                                          int k, int lane) {
+    if (k >= n) return;
+    const uint8_t* src = idx + (size_t) k * cs;
+    if ((((uintptr_t) idx | (uintptr_t) cs) & 15u) == 0) {
+        if (lane < kKeyVecs) codes[(size_t) k * kKeyVecs + lane] = reinterpret_cast<const uint4*>(src)[lane];
+    } else {
+        reinterpret_cast<uint32_t*>(codes)[(size_t) k * (kIdxDim / 4) + lane] =
+            reinterpret_cast<const uint32_t*>(src)[lane];
+    }
+    if (lane == 0) scales[k] = *reinterpret_cast<const float*>(src + kIdxDim);
+}
+__global__ void idx_gather_keys_e4m3_kernel(const uint8_t* idx, int64_t cs, int k0, int n, uint4* codes, float* scales,
+                                            const int32_t* last_pos) {
+    bk::pdl_wait();
+    if (last_pos) n = min(n, *last_pos - k0 + 1);
+    idx_gather_keys_e4m3_stage(idx, cs, n, codes, scales, blockIdx.x * 4 + (threadIdx.x >> 5), threadIdx.x & 31);
+}
 
 __device__ __forceinline__ unsigned sdsa_smem_addr(const void* p) {
     return (unsigned) __cvta_generic_to_shared(p);
@@ -250,7 +268,8 @@ __device__ __forceinline__ int sw128(int row, int byte_off) { return byte_off ^ 
 // Out-of-range keys pass src_bytes = 0 so hardware zero-fills shared memory without issuing a global load.
 template <int kKeys, int kThreads>
 __device__ __forceinline__ void key_tile_cpasync(bool aligned16, const uint8_t* __restrict__ idx, int64_t cs,
-                                                 int64_t key0, int64_t n, uint8_t (*sb)[kIdxDim], float* sks) {
+                                                 int64_t key0, int64_t n, uint8_t (*sb)[kIdxDim], float* sks,
+                                                 const float* k_scales = nullptr) {
     const int tid = (int) threadIdx.x;
     if (aligned16) {
         static_assert((kKeys * kKeyVecs) % kThreads == 0 && kKeys <= kThreads);
@@ -268,7 +287,8 @@ __device__ __forceinline__ void key_tile_cpasync(bool aligned16, const uint8_t* 
         if (tid < kKeys) {
             const int64_t skey = key0 + tid;
             const int64_t ckey = skey < n ? skey : (n - 1);
-            sdsa_cp_async4_z(&sks[tid], idx + (size_t) ckey * cs + kIdxDim, skey < n ? 4 : 0);
+            const void* src = k_scales ? static_cast<const void*>(k_scales + ckey) : idx + (size_t) ckey * cs + kIdxDim;
+            sdsa_cp_async4_z(&sks[tid], src, skey < n ? 4 : 0);
         }
     } else {
 #pragma unroll
@@ -286,12 +306,12 @@ __device__ __forceinline__ void key_tile_cpasync(bool aligned16, const uint8_t* 
     }
 }
 
-// Prefetch one 64-key tile's code line (+0) and scale line (+128) into L2 for strided pooled caches.
+// Prefetch code lines and the strided scale lines. Planar scales are loaded together by cp.async.
 template <int kKeys>
 __device__ __forceinline__ void key_tile_prefetch_one(const uint8_t* __restrict__ idx, int64_t cs, int64_t pf_key0,
-                                                      int64_t limit) {
+                                                      int64_t limit, bool planar = false) {
     const int tid = (int) threadIdx.x;
-    if (tid < 2 * kKeys) {
+    if (tid < (planar ? kKeys : 2 * kKeys)) {
         const int kk = tid & (kKeys - 1);
         const int byte_off = (tid >= kKeys) ? kIdxDim : 0;
         const int64_t key = pf_key0 + kk;
@@ -342,7 +362,8 @@ template <bool Q_E4M3>
 __device__ void idx_scores_wide_stage(const void* __restrict__ q_ptr, const float* __restrict__ qw,
                                       const int32_t* __restrict__ pos, int rows, int top_k,
                                       const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores, int64_t ld,
-                                      int r0, int tpb, int64_t key_begin = 0, int64_t key_end = INT64_MAX) {
+                                      int r0, int tpb, int64_t key_begin = 0, int64_t key_end = INT64_MAX,
+                                      const float* k_scales = nullptr) {
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     __shared__ int64_t s_n;
     if (threadIdx.x == 0) {
@@ -357,22 +378,17 @@ __device__ void idx_scores_wide_stage(const void* __restrict__ q_ptr, const floa
     __shared__ __align__(16) uint8_t sb[2][kScoreKeys][kIdxDim];
     __shared__ float sks[2][kScoreKeys];
     __syncthreads();
-    const int64_t n_all = s_n;
-    if (n_all <= key_begin) return;
-    const int64_t t0 = (int64_t) blockIdx.x * tpb;
-    const int64_t total_tiles = (n_all - key_begin + kScoreKeys - 1) / kScoreKeys;
+    const int64_t n_keys = s_n - key_begin, t0 = (int64_t) blockIdx.x * tpb;
+    const int64_t total_tiles = (n_keys + kScoreKeys - 1) / kScoreKeys;
     if (t0 >= total_tiles) return;
     const int n_tiles = (int) min((int64_t) tpb, total_tiles - t0);
-    const int64_t key_limit = min(key_begin + (t0 + n_tiles) * (int64_t) kScoreKeys, n_all);
+    const int64_t key_limit = min((t0 + n_tiles) * (int64_t) kScoreKeys, n_keys);
     const bool aligned16 = ((((uintptr_t) idx) | (uintptr_t) cs) & 15u) == 0u;
-
-    // Issue tile 0 via cp.async, then load Q and prefetch tiles 1..2 while tile 0 is in flight.
-    key_tile_cpasync<kScoreKeys, kScoreWarps * 32>(aligned16, idx, cs, key_begin + t0 * kScoreKeys, n_all, sb[0], sks[0]);
+    key_tile_cpasync<kScoreKeys, kScoreWarps * 32>(aligned16, idx, cs, t0 * kScoreKeys, n_keys, sb[0], sks[0], k_scales);
     sdsa_cp_commit();
     q_tile_load<Q_E4M3, kScoreRows, kScoreWarps * 32>(q_ptr, r0, rows, sa);
-    if (n_tiles > 1) key_tile_prefetch_one<kScoreKeys>(idx, cs, key_begin + (t0 + 1) * kScoreKeys, key_limit);
-    if (n_tiles > 2) key_tile_prefetch_one<kScoreKeys>(idx, cs, key_begin + (t0 + 2) * kScoreKeys, key_limit);
-
+    if (n_tiles > 1) key_tile_prefetch_one<kScoreKeys>(idx, cs, (t0 + 1) * kScoreKeys, key_limit, k_scales != nullptr);
+    if (n_tiles > 2) key_tile_prefetch_one<kScoreKeys>(idx, cs, (t0 + 2) * kScoreKeys, key_limit, k_scales != nullptr);
     const int g = lane >> 2, t_lane = lane & 3, h = g & 3;
     int r_out[2];
     float w_out[2];
@@ -385,17 +401,16 @@ __device__ void idx_scores_wide_stage(const void* __restrict__ q_ptr, const floa
         w_out[half] = live ? qw[(size_t) r * kIdxHeads + h] : 0.f;
         n_out[half] = live ? min((int64_t) pos[r] + 1, key_end) : 0;
     }
-
     for (int ti = 0; ti < n_tiles; ++ti) {
         sdsa_cp_wait<0>();
         __syncthreads();
         if (ti + 1 < n_tiles) {
-            key_tile_cpasync<kScoreKeys, kScoreWarps * 32>(aligned16, idx, cs, key_begin + (t0 + ti + 1) * kScoreKeys,
-                                                           n_all, sb[(ti + 1) & 1], sks[(ti + 1) & 1]);
+            key_tile_cpasync<kScoreKeys, kScoreWarps * 32>(aligned16, idx, cs, (t0 + ti + 1) * kScoreKeys, n_keys,
+                                                           sb[(ti + 1) & 1], sks[(ti + 1) & 1], k_scales);
             sdsa_cp_commit();
         }
-        if (ti + 3 < n_tiles) key_tile_prefetch_one<kScoreKeys>(idx, cs, key_begin + (t0 + ti + 3) * kScoreKeys, key_limit);
-
+        if (ti + 3 < n_tiles) key_tile_prefetch_one<kScoreKeys>(idx, cs, (t0 + ti + 3) * kScoreKeys, key_limit,
+                                                               k_scales != nullptr);
         const int st = ti & 1;
         const int64_t key0 = key_begin + (t0 + ti) * kScoreKeys;
         float acc[kScoreKeys / 8][4] = {};
@@ -433,15 +448,14 @@ __device__ void idx_scores_wide_stage(const void* __restrict__ q_ptr, const floa
         }
     }
 }
-
 template <bool Q_E4M3>
 __global__ void __launch_bounds__(kScoreWarps * 32, 2) idx_scores_kernel(
     const void* __restrict__ q_ptr, const float* __restrict__ qw, const int32_t* __restrict__ pos, int rows, int top_k,
     const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores, int64_t ld, int tpb, int64_t key_begin,
-    int64_t key_end) {
+    int64_t key_end, const float* k_scales) {
     bk::pdl_wait();
     idx_scores_wide_stage<Q_E4M3>(q_ptr, qw, pos, rows, top_k, idx, cs, scores, ld, (int) blockIdx.y * kScoreRows, tpb,
-                                  key_begin, key_end);
+                                  key_begin, key_end, k_scales);
 }
 
 __global__ void __launch_bounds__(kScoreWarps * 32, 2) idx_scores_wide_segs_kernel(
@@ -575,8 +589,6 @@ __global__ void __launch_bounds__(kDecScoreWarps * 32, 4) idx_scores_decode_segs
                                   scores + (size_t) (sg.row0 - score_row0) * ld, ld, r0, tpb);
 }
 
-// ---- thin attention kernel wrappers (top-k kernels live in sdsa_topk.cuh) --------------------------------------------
-
 template <KvFmt F>
 __global__ void __launch_bounds__(kAttnThreads, 2) attend_kernel(const float* __restrict__ q, int64_t ld_q,
                                                                  const int32_t* __restrict__ pos,
@@ -691,7 +703,7 @@ void launch_idx_scores(const void* q_ptr, const float* qw, const int32_t* pos, i
         const int tpb = score_tiles_per_block(n_key_tiles, row_blocks, false, st);
         const dim3 grid((unsigned) ((n_key_tiles + tpb - 1) / tpb), (unsigned) row_blocks);
         bk::launch_pdl(idx_scores_kernel<Q_E4M3>, grid, dim3(kScoreWarps * 32), 0, st, q_ptr, qw, pos, rows, top_k, c.idx, cs,
-                       scores, ld, tpb, (int64_t) 0, max_keys);
+                       scores, ld, tpb, (int64_t) 0, max_keys, nullptr);
     }
     check(Q_E4M3 ? "idx_scores_e4m3" : "idx_scores");
 }
@@ -858,9 +870,18 @@ void idx_topk(const float* scores, int64_t ld, const int32_t* pos, int rows, int
     check("idx_topk");
 }
 
+void idx_gather_keys_e4m3(const void* idx, int64_t stride, int k0, int n_keys, void* dst_codes, float* dst_scales,
+                          void* stream, const int32_t* last_pos) {
+    if (n_keys <= 0) return;
+    const auto* src = static_cast<const uint8_t*>(idx) + (size_t) k0 * stride;
+    bk::launch_pdl(idx_gather_keys_e4m3_kernel, dim3((n_keys + 3) / 4), dim3(128), 0, (cudaStream_t) stream, src,
+                   stride, k0, n_keys, static_cast<uint4*>(dst_codes), dst_scales, last_pos);
+    check("idx_gather_keys_e4m3");
+}
+
 void idx_scores_topk_e4m3(const uint8_t* q8, const float* qw, const int32_t* pos, int rows, int heads, int top_k,
                           const SdsaCache& c, int64_t max_keys, float* scores, int64_t score_cap, int32_t* sel,
-                          void* scratch, void* stream) {
+                          void* scratch, void* stream, IdxPlanarKeys planar) {
     if (rows <= 0 || max_keys <= top_k) return;
     if (heads != kIdxHeads) throw std::runtime_error("mistral5 idx_scores_topk_e4m3: the indexer has 4 heads");
     if (score_cap < (int64_t) rows * std::min<int64_t>(max_keys, (int64_t) kTopChunkKeys))
@@ -872,27 +893,35 @@ void idx_scores_topk_e4m3(const uint8_t* q8, const float* qw, const int32_t* pos
     }
     if (!scratch || top_k > kTopChunkKeys || max_keys > (int64_t) kTopMaxChunks * kTopChunkKeys)
         throw std::runtime_error("mistral5 idx_scores_topk_e4m3: unsupported top_k, max_keys or scratch");
-    constexpr int64_t kL2ScoreBudget = (int64_t) 1 << 24;   // 64 MiB of fp32 scores fits inside RTX 5090's 96 MiB L2
+    constexpr int64_t kL2ScoreBudget = (int64_t) 1 << 24;
     const cudaStream_t st = (cudaStream_t) stream;
     const int64_t cs = idx_stride(c);
     const int chunks = (int) ((max_keys + kTopChunkKeys - 1) / kTopChunkKeys);
-    const int64_t budget = std::min<int64_t>(score_cap, kL2ScoreBudget);
-    const int max_g = (int) std::max<int64_t>(1, budget / ((int64_t) rows * kTopChunkKeys));
+    const int planar_begin = (planar.k0 + kTopChunkKeys - 1) / kTopChunkKeys;
+    const int planar_end = planar.k1 >= max_keys ? chunks : planar.k1 / kTopChunkKeys;
+    const bool has_planar = planar.codes && planar.scales && planar_begin < planar_end;
+    const int max_g = (int) std::max<int64_t>(1, std::min(score_cap, kL2ScoreBudget) / ((int64_t) rows * kTopChunkKeys));
     auto* cand = static_cast<uint64_t*>(scratch);
     auto* count = reinterpret_cast<int*>(static_cast<uint8_t*>(scratch) + (size_t) rows * chunks * top_k * sizeof(uint64_t));
     const int64_t row_blocks = (rows + kScoreRows - 1) / kScoreRows;
-    for (int ch0 = 0; ch0 < chunks; ch0 += max_g) {
-        const int g = std::min(max_g, chunks - ch0);
+    for (int ch0 = 0; ch0 < chunks;) {
+        const bool use_planar = has_planar && ch0 >= planar_begin && ch0 < planar_end;
+        const int limit = use_planar ? planar_end : (has_planar && ch0 < planar_begin ? planar_begin : chunks);
+        const int g = std::min(max_g, limit - ch0);
         const int64_t key_begin = (int64_t) ch0 * kTopChunkKeys;
         const int64_t key_end = std::min<int64_t>(max_keys, (int64_t) (ch0 + g) * kTopChunkKeys);
+        const int64_t offset = key_begin - planar.k0;
+        const uint8_t* codes = use_planar ? planar.codes + offset * kIdxDim : c.idx + key_begin * cs;
+        const float* scales = use_planar ? planar.scales + offset : nullptr;
         const int64_t slice_ld = (int64_t) g * kTopChunkKeys;
         const int64_t n_key_tiles = (key_end - key_begin + kScoreKeys - 1) / kScoreKeys;
         const int tpb = score_tiles_per_block(n_key_tiles, row_blocks, false, st);
         const dim3 grid((unsigned) ((n_key_tiles + tpb - 1) / tpb), (unsigned) row_blocks);
         bk::launch_pdl(idx_scores_kernel<true>, grid, dim3(kScoreWarps * 32), 0, st, (const void*) q8, qw, pos, rows, top_k,
-                       c.idx, cs, scores, slice_ld, tpb, key_begin, key_end);
+                       codes, use_planar ? kIdxDim : cs, scores, slice_ld, tpb, key_begin, key_end, scales);
         bk::launch_pdl(idx_topk_chunk_slice_kernel, dim3((unsigned) g, (unsigned) rows), dim3(kTopThreads), 0, st, scores,
                        slice_ld, pos, top_k, ch0, kTopChunkKeys, chunks, cand, count);
+        ch0 += g;
     }
     launch_idx_topk_merge(pos, rows, top_k, kTopChunkKeys, chunks, scratch, sel, st);
     check("idx_scores_topk_e4m3");

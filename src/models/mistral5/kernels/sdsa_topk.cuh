@@ -15,10 +15,12 @@ namespace {
 
 constexpr int kTopThreads = 1024;
 constexpr int kTopHistBins = 2048;       // 11 bits (passes 0 & 1); 1024 bins (10 bits) for pass 2
+constexpr uint32_t kTopFastCap = 32u;    // one compacted key per lane, reusing the histogram
 constexpr int kTopChunkKeys = 8192;      // 8192 floats = 8 floats/thread (single global read, register-cached)
 constexpr int kTopChunkMinKeys = kTopChunkKeys + 1;  // split whenever max_keys > 8192 so Stage-1 stays register-cached
 constexpr int kTopMaxChunks = 128;
 constexpr int kTopCandRegMax = 16384;    // 16 uint64_t candidates/thread = 16384 per block, register-cached
+static_assert(kTopFastCap <= 32u && kTopFastCap <= kTopHistBins);
 
 __device__ __forceinline__ uint32_t order_key(float f) {
     const uint32_t u = __float_as_uint(f);
@@ -27,11 +29,12 @@ __device__ __forceinline__ uint32_t order_key(float f) {
 
 struct TopRadixShared {
     uint32_t hist[kTopHistBins];
-    int32_t wsum[32];
-    int32_t wt[32];
+    uint32_t wsum[32];
+    uint32_t wt[32];
     uint32_t thr_bin;
     uint32_t need;
     uint32_t eq_total;
+    uint32_t buf_cnt;
 };
 
 __device__ __forceinline__ void hist_add_warp(uint32_t* hist, bool valid, uint32_t bin, int lane) {
@@ -52,9 +55,9 @@ __device__ __forceinline__ void find_thr_bin_2048(TopRadixShared& sm, uint32_t w
         const uint32_t y = __shfl_down_sync(0xffffffffu, pair_above, o);
         if (lane + o < 32) pair_above += y;
     }
-    if (lane == 0) sm.wsum[warp] = (int32_t) pair_above;
+    if (lane == 0) sm.wsum[warp] = pair_above;
     __syncthreads();
-    uint32_t wv = (uint32_t) sm.wsum[lane];
+    uint32_t wv = sm.wsum[lane];
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
         const uint32_t y = __shfl_down_sync(0xffffffffu, wv, o);
@@ -74,6 +77,7 @@ __device__ __forceinline__ void find_thr_bin_2048(TopRadixShared& sm, uint32_t w
         sm.need = want - above_b1;
         sm.eq_total = c0;
     }
+    if (tid == 0) sm.buf_cnt = 0u;
     __syncthreads();
 }
 
@@ -88,9 +92,9 @@ __device__ __forceinline__ void find_thr_bin_1024(TopRadixShared& sm, uint32_t w
         const uint32_t y = __shfl_down_sync(0xffffffffu, above, o);
         if (lane + o < 32) above += y;
     }
-    if (lane == 0) sm.wsum[warp] = (int32_t) above;
+    if (lane == 0) sm.wsum[warp] = above;
     __syncthreads();
-    uint32_t wv = (uint32_t) sm.wsum[lane];
+    uint32_t wv = sm.wsum[lane];
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
         const uint32_t y = __shfl_down_sync(0xffffffffu, wv, o);
@@ -108,70 +112,121 @@ __device__ __forceinline__ void find_thr_bin_1024(TopRadixShared& sm, uint32_t w
     __syncthreads();
 }
 
-__device__ __forceinline__ int block_excl_scan(int32_t* scratch, int cnt, int& total) {
+// Single-warp descending bitonic select over <= 32 valid uint32_t keys (0..0xFFFFFFFF all supported).
+__device__ __forceinline__ void warp_bitonic_select(uint32_t k, uint32_t v, uint32_t want, int lane,
+                                                    uint32_t& out_thr, uint32_t& out_need) {
+#pragma unroll
+    for (int size = 2; size <= 32; size <<= 1) {
+        const bool asc_blk = (lane & size) != 0;
+#pragma unroll
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            const uint32_t pk = __shfl_xor_sync(0xffffffffu, k, stride);
+            const uint32_t pv = __shfl_xor_sync(0xffffffffu, v, stride);
+            const bool want_max = ((lane & stride) == 0) != asc_blk;
+            const bool my_gt = (v != pv) ? (v > pv) : (k > pk);
+            if (want_max ? !my_gt : my_gt) {
+                k = pk;
+                v = pv;
+            }
+        }
+    }
+    const uint32_t thr = __shfl_sync(0xffffffffu, k, (int) (want - 1u));
+    const uint32_t gt_cnt = (uint32_t) __popc(__ballot_sync(0xffffffffu, v != 0u && k > thr));
+    out_thr = thr;
+    out_need = want - gt_cnt;
+}
+
+__device__ __forceinline__ void compact_4x_warp(uint32_t* buf, uint32_t* cnt, const uint32_t (&ks)[4], uint8_t vmask,
+                                                uint32_t mask, uint32_t pre, int lane) {
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const bool match = (((vmask >> q) & 1u) != 0u) && ((ks[q] & mask) == pre);
+        const uint32_t bm = __ballot_sync(0xffffffffu, match);
+        if (bm) {
+            const int leader = __ffs(bm) - 1;
+            uint32_t base = 0u;
+            if (lane == leader) base = atomicAdd(cnt, (uint32_t) __popc(bm));
+            base = __shfl_sync(0xffffffffu, base, leader);
+            if (match) buf[base + (uint32_t) __popc(bm & ((1u << lane) - 1u))] = ks[q];
+        }
+    }
+}
+
+// Warp zero selects from the compacted threshold bin. Larger bins stay on the block-wide radix path.
+__device__ __forceinline__ void refine_small_warp0(TopRadixShared& sm, uint32_t m, uint32_t want) {
+    const int lane = (int) threadIdx.x;
+    const uint32_t valid = (uint32_t) lane < m;
+    const uint32_t key = valid ? sm.hist[lane] : 0u;
+    uint32_t thr, need;
+    warp_bitonic_select(key, valid, want, lane, thr, need);
+    if (lane == 0) {
+        sm.thr_bin = thr;
+        sm.need = need;
+    }
+}
+
+__device__ __forceinline__ uint32_t block_excl_scan_u32(uint32_t* scratch, uint32_t val, uint32_t& total) {
     const int tid = (int) threadIdx.x;
     const int lane = tid & 31, warp = tid >> 5;
-    int inc = cnt;
+    uint32_t inc = val;
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
-        const int y = __shfl_up_sync(0xffffffffu, inc, o);
+        const uint32_t y = __shfl_up_sync(0xffffffffu, inc, o);
         if (lane >= o) inc += y;
     }
     if (lane == 31) scratch[warp] = inc;
     __syncthreads();
-    int wv = scratch[lane];
+    uint32_t wv = scratch[lane];
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
-        const int y = __shfl_up_sync(0xffffffffu, wv, o);
+        const uint32_t y = __shfl_up_sync(0xffffffffu, wv, o);
         if (lane >= o) wv += y;
     }
     total = __shfl_sync(0xffffffffu, wv, 31);
-    const int prev = __shfl_sync(0xffffffffu, wv, warp > 0 ? warp - 1 : 0);
-    const int before = warp > 0 ? prev : 0;
-    return before + (inc - cnt);
+    const uint32_t prev = __shfl_sync(0xffffffffu, wv, warp > 0 ? warp - 1 : 0);
+    const uint32_t before = warp > 0 ? prev : 0u;
+    return before + (inc - val);
 }
 
-// Compact 4 contiguous elements [base_idx .. base_idx + 3] per thread in ascending order.
+// Compact 4 contiguous elements [base_idx .. base_idx + 3] per thread in ascending order using 1 packed scan.
+// Callers alternate scratch between sm.wsum and sm.wt across groups, eliminating trailing barriers.
 template <class Out>
-__device__ __forceinline__ void emit_4x_ordered(TopRadixShared& sm, const uint32_t (&ks)[4], uint8_t vmask,
+__device__ __forceinline__ void emit_4x_ordered(uint32_t* scratch, const uint32_t (&ks)[4], uint8_t vmask,
                                                 int64_t base_idx, uint32_t thr, uint32_t mask, uint32_t want_ties,
                                                 int& ties_taken, int& out_base, Out out) {
     uint8_t above_m = 0, tie_m = 0;
-    int n_tie = 0;
+    uint32_t n_gt = 0u, n_tie = 0u;
 #pragma unroll
     for (int q = 0; q < 4; ++q) {
         if ((vmask >> q) & 1u) {
             const uint32_t km = ks[q] & mask;
             if (km > thr) {
                 above_m |= (uint8_t) (1u << q);
+                ++n_gt;
             } else if (km == thr) {
                 tie_m |= (uint8_t) (1u << q);
                 ++n_tie;
             }
         }
     }
-    int all_t = 0;
-    const int tie_off = block_excl_scan(sm.wt, n_tie, all_t);
-    uint8_t keep_m = above_m;
+    uint32_t total_packed = 0u;
+    const uint32_t excl = block_excl_scan_u32(scratch, (n_tie << 16) | n_gt, total_packed);
+    const int gt_off = (int) (excl & 0xFFFFu), tie_off = (int) (excl >> 16);
+    const int all_gt = (int) (total_packed & 0xFFFFu), all_t = (int) (total_packed >> 16);
+    const int rem_ties = max(0, (int) want_ties - ties_taken);
+    int r_cur = out_base + gt_off + min(tie_off, rem_ties);
     int t_cur = ties_taken + tie_off;
 #pragma unroll
     for (int q = 0; q < 4; ++q) {
-        if ((tie_m >> q) & 1u) {
-            if (t_cur < (int) want_ties) keep_m |= (uint8_t) (1u << q);
+        if ((above_m >> q) & 1u) {
+            out(r_cur++, base_idx + q, ks[q]);
+        } else if ((tie_m >> q) & 1u) {
+            if (t_cur < (int) want_ties) out(r_cur++, base_idx + q, ks[q]);
             ++t_cur;
         }
     }
-    const int n_keep = __popc((unsigned) keep_m);
-    int total_keep = 0;
-    const int out_off = block_excl_scan(sm.wsum, n_keep, total_keep);
-    int r_cur = out_base + out_off;
-#pragma unroll
-    for (int q = 0; q < 4; ++q) {
-        if ((keep_m >> q) & 1u) out(r_cur++, base_idx + q, ks[q]);
-    }
     ties_taken += all_t;
-    out_base += total_keep;
-    __syncthreads();
+    out_base += all_gt + min(all_t, rem_ties);
 }
 
 // Single-read register-cached 11+11+10 bit top-k for n <= 8192 (8 floats/thread).
@@ -223,10 +278,12 @@ __device__ void top_select_f32_reg8k_stage(TopRadixShared& sm, const float* __re
         const bool ok0 = ((vm0 >> q) & 1u) != 0u;
         hist_add_warp(sm.hist, ok0, ok0 ? (rk0[q] >> 21) : 0u, lane);
     }
+    if (n > 4096) {
 #pragma unroll
-    for (int q = 0; q < 4; ++q) {
-        const bool ok1 = ((vm1 >> q) & 1u) != 0u;
-        hist_add_warp(sm.hist, ok1, ok1 ? (rk1[q] >> 21) : 0u, lane);
+        for (int q = 0; q < 4; ++q) {
+            const bool ok1 = ((vm1 >> q) & 1u) != 0u;
+            hist_add_warp(sm.hist, ok1, ok1 ? (rk1[q] >> 21) : 0u, lane);
+        }
     }
     __syncthreads();
     find_thr_bin_2048(sm, take);
@@ -235,49 +292,76 @@ __device__ void top_select_f32_reg8k_stage(TopRadixShared& sm, const float* __re
     uint32_t want = sm.need;
 
     if (want < sm.eq_total) {
-        sm.hist[tid] = 0u;
-        sm.hist[tid + kTopThreads] = 0u;
-        __syncthreads();
+        if (sm.eq_total <= kTopFastCap) {
+            const uint32_t eq = sm.eq_total;
+            compact_4x_warp(sm.hist, &sm.buf_cnt, rk0, vm0, mask, pre, lane);
+            if (n > 4096) compact_4x_warp(sm.hist, &sm.buf_cnt, rk1, vm1, mask, pre, lane);
+            __syncthreads();
+            if (tid < 32) refine_small_warp0(sm, eq, want);
+            __syncthreads();
+            pre = sm.thr_bin;
+            mask = 0xFFFFFFFFu;
+            want = sm.need;
+        } else {
+            sm.hist[tid] = 0u;
+            sm.hist[tid + kTopThreads] = 0u;
+            __syncthreads();
 #pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            const bool ok0 = (((vm0 >> q) & 1u) != 0u) && ((rk0[q] & mask) == pre);
-            hist_add_warp(sm.hist, ok0, ok0 ? ((rk0[q] >> 10) & 0x7FFu) : 0u, lane);
-        }
+            for (int q = 0; q < 4; ++q) {
+                const bool ok0 = (((vm0 >> q) & 1u) != 0u) && ((rk0[q] & mask) == pre);
+                hist_add_warp(sm.hist, ok0, ok0 ? ((rk0[q] >> 10) & 0x7FFu) : 0u, lane);
+            }
+            if (n > 4096) {
 #pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            const bool ok1 = (((vm1 >> q) & 1u) != 0u) && ((rk1[q] & mask) == pre);
-            hist_add_warp(sm.hist, ok1, ok1 ? ((rk1[q] >> 10) & 0x7FFu) : 0u, lane);
-        }
-        __syncthreads();
-        find_thr_bin_2048(sm, want);
-        pre |= sm.thr_bin << 10;
-        mask |= 0x001FFC00u;
-        want = sm.need;
-    }
-
-    if (want < sm.eq_total) {
-        sm.hist[tid] = 0u;
-        __syncthreads();
+                for (int q = 0; q < 4; ++q) {
+                    const bool ok1 = (((vm1 >> q) & 1u) != 0u) && ((rk1[q] & mask) == pre);
+                    hist_add_warp(sm.hist, ok1, ok1 ? ((rk1[q] >> 10) & 0x7FFu) : 0u, lane);
+                }
+            }
+            __syncthreads();
+            find_thr_bin_2048(sm, want);
+            pre |= sm.thr_bin << 10;
+            mask |= 0x001FFC00u;
+            want = sm.need;
+            if (want < sm.eq_total) {
+                if (sm.eq_total <= kTopFastCap) {
+                    const uint32_t eq = sm.eq_total;
+                    compact_4x_warp(sm.hist, &sm.buf_cnt, rk0, vm0, mask, pre, lane);
+                    if (n > 4096) compact_4x_warp(sm.hist, &sm.buf_cnt, rk1, vm1, mask, pre, lane);
+                    __syncthreads();
+                    if (tid < 32) refine_small_warp0(sm, eq, want);
+                    __syncthreads();
+                    pre = sm.thr_bin;
+                    mask = 0xFFFFFFFFu;
+                    want = sm.need;
+                } else {
+                    sm.hist[tid] = 0u;
+                    __syncthreads();
 #pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            const bool ok0 = (((vm0 >> q) & 1u) != 0u) && ((rk0[q] & mask) == pre);
-            hist_add_warp(sm.hist, ok0, ok0 ? (rk0[q] & 0x3FFu) : 0u, lane);
-        }
+                    for (int q = 0; q < 4; ++q) {
+                        const bool ok0 = (((vm0 >> q) & 1u) != 0u) && ((rk0[q] & mask) == pre);
+                        hist_add_warp(sm.hist, ok0, ok0 ? (rk0[q] & 0x3FFu) : 0u, lane);
+                    }
+                    if (n > 4096) {
 #pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            const bool ok1 = (((vm1 >> q) & 1u) != 0u) && ((rk1[q] & mask) == pre);
-            hist_add_warp(sm.hist, ok1, ok1 ? (rk1[q] & 0x3FFu) : 0u, lane);
+                        for (int q = 0; q < 4; ++q) {
+                            const bool ok1 = (((vm1 >> q) & 1u) != 0u) && ((rk1[q] & mask) == pre);
+                            hist_add_warp(sm.hist, ok1, ok1 ? (rk1[q] & 0x3FFu) : 0u, lane);
+                        }
+                    }
+                    __syncthreads();
+                    find_thr_bin_1024(sm, want);
+                    pre |= sm.thr_bin;
+                    mask = 0xFFFFFFFFu;
+                    want = sm.need;
+                }
+            }
         }
-        __syncthreads();
-        find_thr_bin_1024(sm, want);
-        pre |= sm.thr_bin;
-        mask = 0xFFFFFFFFu;
-        want = sm.need;
     }
 
     int ties_taken = 0, out_base = 0;
-    emit_4x_ordered(sm, rk0, vm0, base0, pre, mask, want, ties_taken, out_base, out);
-    if (n > 4096) emit_4x_ordered(sm, rk1, vm1, base1, pre, mask, want, ties_taken, out_base, out);
+    emit_4x_ordered(sm.wsum, rk0, vm0, base0, pre, mask, want, ties_taken, out_base, out);
+    if (n > 4096) emit_4x_ordered(sm.wt, rk1, vm1, base1, pre, mask, want, ties_taken, out_base, out);
 }
 
 // General 3-pass (11+11+10 bit) coalesced float4 top-k over arbitrary n scores s[0..n).
@@ -346,7 +430,7 @@ __device__ void top_select_f32_stage(TopRadixShared& sm, const float* __restrict
     }
 
     int ties_taken = 0, out_base = 0;
-    for (int64_t c0 = 0; c0 < n; c0 += 4 * kTopThreads) {
+    for (int64_t c0 = 0, grp = 0; c0 < n; c0 += 4 * kTopThreads, ++grp) {
         const int64_t i4 = (c0 >> 2) + tid;
         const int64_t bidx = i4 << 2;
         uint32_t ks[4] = {0u, 0u, 0u, 0u};
@@ -360,7 +444,7 @@ __device__ void top_select_f32_stage(TopRadixShared& sm, const float* __restrict
             for (int q = 0; q < 4; ++q)
                 if (bidx + q < n) { ks[q] = order_key(s[bidx + q]); vm |= (uint8_t) (1u << q); }
         }
-        emit_4x_ordered(sm, ks, vm, bidx, pre, mask, want, ties_taken, out_base, out);
+        emit_4x_ordered((grp & 1) ? sm.wt : sm.wsum, ks, vm, bidx, pre, mask, want, ties_taken, out_base, out);
     }
 }
 
@@ -446,57 +530,54 @@ __device__ void top_select_cand_stage(TopRadixShared& sm, const uint64_t* __rest
     }
 
     int ties_taken = 0, out_base = 0;
-    for (int64_t c0 = 0; c0 < total_valid; c0 += 4 * kTopThreads) {
+    for (int64_t c0 = 0, grp = 0; c0 < total_valid; c0 += 4 * kTopThreads, ++grp) {
         const int64_t i4 = (c0 >> 2) + tid;
         const int64_t bidx = i4 << 2;
         uint32_t ks[4];
         uint8_t vm = 0u;
         load4(i4, bidx, ks, vm);
-        emit_4x_ordered(sm, ks, vm, bidx, pre, mask, want, ties_taken, out_base, out);
+        emit_4x_ordered((grp & 1) ? sm.wt : sm.wsum, ks, vm, bidx, pre, mask, want, ties_taken, out_base, out);
     }
 }
 
-// Compact 4 contiguous register-cached candidates (order_key, orig_pos) per thread in ascending order.
+// Compact 4 contiguous register-cached candidates (order_key, orig_pos) per thread in ascending order (1 packed scan).
 template <class Out>
-__device__ __forceinline__ void emit_4x_ordered_cand(TopRadixShared& sm, const uint32_t (&ks)[4], const uint32_t (&ps)[4],
+__device__ __forceinline__ void emit_4x_ordered_cand(uint32_t* scratch, const uint32_t (&ks)[4], const uint32_t (&ps)[4],
                                                      uint8_t vmask, uint32_t thr, uint32_t mask, uint32_t want_ties,
                                                      int& ties_taken, int& out_base, Out out) {
     uint8_t above_m = 0, tie_m = 0;
-    int n_tie = 0;
+    uint32_t n_gt = 0u, n_tie = 0u;
 #pragma unroll
     for (int q = 0; q < 4; ++q) {
         if ((vmask >> q) & 1u) {
             const uint32_t km = ks[q] & mask;
             if (km > thr) {
                 above_m |= (uint8_t) (1u << q);
+                ++n_gt;
             } else if (km == thr) {
                 tie_m |= (uint8_t) (1u << q);
                 ++n_tie;
             }
         }
     }
-    int all_t = 0;
-    const int tie_off = block_excl_scan(sm.wt, n_tie, all_t);
-    uint8_t keep_m = above_m;
+    uint32_t total_packed = 0u;
+    const uint32_t excl = block_excl_scan_u32(scratch, (n_tie << 16) | n_gt, total_packed);
+    const int gt_off = (int) (excl & 0xFFFFu), tie_off = (int) (excl >> 16);
+    const int all_gt = (int) (total_packed & 0xFFFFu), all_t = (int) (total_packed >> 16);
+    const int rem_ties = max(0, (int) want_ties - ties_taken);
+    int r_cur = out_base + gt_off + min(tie_off, rem_ties);
     int t_cur = ties_taken + tie_off;
 #pragma unroll
     for (int q = 0; q < 4; ++q) {
-        if ((tie_m >> q) & 1u) {
-            if (t_cur < (int) want_ties) keep_m |= (uint8_t) (1u << q);
+        if ((above_m >> q) & 1u) {
+            out(r_cur++, ks[q], ps[q]);
+        } else if ((tie_m >> q) & 1u) {
+            if (t_cur < (int) want_ties) out(r_cur++, ks[q], ps[q]);
             ++t_cur;
         }
     }
-    const int n_keep = __popc((unsigned) keep_m);
-    int total_keep = 0;
-    const int out_off = block_excl_scan(sm.wsum, n_keep, total_keep);
-    int r_cur = out_base + out_off;
-#pragma unroll
-    for (int q = 0; q < 4; ++q) {
-        if ((keep_m >> q) & 1u) out(r_cur++, ks[q], ps[q]);
-    }
     ties_taken += all_t;
-    out_base += total_keep;
-    __syncthreads();
+    out_base += all_gt + min(all_t, rem_ties);
 }
 
 // Single-read register-cached 11+11+10 bit top-k over up to 16384 packed uint64_t candidates (16/thread).
@@ -560,44 +641,71 @@ __device__ void top_select_cand_reg16k_stage(TopRadixShared& sm, const uint64_t*
     uint32_t want = sm.need;
 
     if (want < sm.eq_total) {
-        sm.hist[tid] = 0u;
-        sm.hist[tid + kTopThreads] = 0u;
-        __syncthreads();
+        if (sm.eq_total <= kTopFastCap) {
+            const uint32_t eq = sm.eq_total;
 #pragma unroll
-        for (int w = 0; w < 4; ++w) {
-            if (w == 0 || w * 4096 < total_valid) {
+            for (int w = 0; w < 4; ++w)
+                if (w == 0 || w * 4096 < total_valid)
+                    compact_4x_warp(sm.hist, &sm.buf_cnt, rk[w], (uint8_t) ((vmask >> (w * 4)) & 0xFu), mask, pre, lane);
+            __syncthreads();
+            if (tid < 32) refine_small_warp0(sm, eq, want);
+            __syncthreads();
+            pre = sm.thr_bin;
+            mask = 0xFFFFFFFFu;
+            want = sm.need;
+        } else {
+            sm.hist[tid] = 0u;
+            sm.hist[tid + kTopThreads] = 0u;
+            __syncthreads();
 #pragma unroll
-                for (int q = 0; q < 4; ++q) {
-                    const bool ok = (((vmask >> (w * 4 + q)) & 1u) != 0u) && ((rk[w][q] & mask) == pre);
-                    hist_add_warp(sm.hist, ok, ok ? ((rk[w][q] >> 10) & 0x7FFu) : 0u, lane);
+            for (int w = 0; w < 4; ++w) {
+                if (w == 0 || w * 4096 < total_valid) {
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        const bool ok = (((vmask >> (w * 4 + q)) & 1u) != 0u) && ((rk[w][q] & mask) == pre);
+                        hist_add_warp(sm.hist, ok, ok ? ((rk[w][q] >> 10) & 0x7FFu) : 0u, lane);
+                    }
+                }
+            }
+            __syncthreads();
+            find_thr_bin_2048(sm, want);
+            pre |= sm.thr_bin << 10;
+            mask |= 0x001FFC00u;
+            want = sm.need;
+            if (want < sm.eq_total) {
+                if (sm.eq_total <= kTopFastCap) {
+                    const uint32_t eq = sm.eq_total;
+#pragma unroll
+                    for (int w = 0; w < 4; ++w)
+                        if (w == 0 || w * 4096 < total_valid)
+                            compact_4x_warp(sm.hist, &sm.buf_cnt, rk[w], (uint8_t) ((vmask >> (w * 4)) & 0xFu), mask, pre, lane);
+                    __syncthreads();
+                    if (tid < 32) refine_small_warp0(sm, eq, want);
+                    __syncthreads();
+                    pre = sm.thr_bin;
+                    mask = 0xFFFFFFFFu;
+                    want = sm.need;
+                } else {
+                    sm.hist[tid] = 0u;
+                    __syncthreads();
+#pragma unroll
+                    for (int w = 0; w < 4; ++w) {
+                        if (w == 0 || w * 4096 < total_valid) {
+#pragma unroll
+                            for (int q = 0; q < 4; ++q) {
+                                const bool ok = (((vmask >> (w * 4 + q)) & 1u) != 0u) && ((rk[w][q] & mask) == pre);
+                                hist_add_warp(sm.hist, ok, ok ? (rk[w][q] & 0x3FFu) : 0u, lane);
+                            }
+                        }
+                    }
+                    __syncthreads();
+                    find_thr_bin_1024(sm, want);
+                    pre |= sm.thr_bin;
+                    mask = 0xFFFFFFFFu;
+                    want = sm.need;
                 }
             }
         }
-        __syncthreads();
-        find_thr_bin_2048(sm, want);
-        pre |= sm.thr_bin << 10;
-        mask |= 0x001FFC00u;
-        want = sm.need;
-    }
-
-    if (want < sm.eq_total) {
-        sm.hist[tid] = 0u;
-        __syncthreads();
-#pragma unroll
-        for (int w = 0; w < 4; ++w) {
-            if (w == 0 || w * 4096 < total_valid) {
-#pragma unroll
-                for (int q = 0; q < 4; ++q) {
-                    const bool ok = (((vmask >> (w * 4 + q)) & 1u) != 0u) && ((rk[w][q] & mask) == pre);
-                    hist_add_warp(sm.hist, ok, ok ? (rk[w][q] & 0x3FFu) : 0u, lane);
-                }
-            }
-        }
-        __syncthreads();
-        find_thr_bin_1024(sm, want);
-        pre |= sm.thr_bin;
-        mask = 0xFFFFFFFFu;
-        want = sm.need;
     }
 
     int ties_taken = 0, out_base = 0;
@@ -605,7 +713,7 @@ __device__ void top_select_cand_reg16k_stage(TopRadixShared& sm, const uint64_t*
     for (int w = 0; w < 4; ++w) {
         if (w == 0 || w * 4096 < total_valid) {
             const uint8_t vw = (uint8_t) ((vmask >> (w * 4)) & 0xFu);
-            emit_4x_ordered_cand(sm, rk[w], rp[w], vw, pre, mask, want, ties_taken, out_base, out);
+            emit_4x_ordered_cand((w & 1) ? sm.wt : sm.wsum, rk[w], rp[w], vw, pre, mask, want, ties_taken, out_base, out);
         }
     }
 }

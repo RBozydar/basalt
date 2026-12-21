@@ -91,20 +91,41 @@ __device__ __forceinline__ float mmvf_block_scatter(float (&values)[P]) {
     return sum;
 }
 
+// Extract word `sel` (0..3) from lane `src`'s uint4 across the warp.
+__device__ __forceinline__ uint32_t shfl_u4_word(const uint4& v, int src, int sel) {
+    const uint32_t x = __shfl_sync(0xffffffffu, v.x, src);
+    const uint32_t y = __shfl_sync(0xffffffffu, v.y, src);
+    const uint32_t z = __shfl_sync(0xffffffffu, v.z, src);
+    const uint32_t w = __shfl_sync(0xffffffffu, v.w, src);
+    return sel == 0 ? x : sel == 1 ? y : sel == 2 ? z : w;
+}
+
+// Coalesced 16-byte load of 2 weight rows x 2 pair-iterations across one warp (8 lanes per (row, iter) cacheline).
 template <int BLOCK_SIZE>
-__global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
+__device__ __forceinline__ uint4 load_bf16_u4(const uint16_t* __restrict__ w, int r0, int n_in, int g, int t) {
+    const int warp = t >> 5, lane = t & 31;
+    const int sg = lane >> 3, q = lane & 7;
+    const int r_ld = sg >> 1, di_ld = sg & 1;
+    const uint4* wr = reinterpret_cast<const uint4*>(w + (size_t) (r0 + r_ld) * n_in);
+    return wr[((2 * g + di_ld) * BLOCK_SIZE + warp * 32) / 4 + q];
+}
+
+// x is non-__restrict__ because weights are staged and prefetched before pdl_wait.
+template <int BLOCK_SIZE>
+__global__ void bf16_f32_mmvf_kernel(const float* x, const uint16_t* __restrict__ w,
                                     float* __restrict__ y, int n_in) {
     const int t = threadIdx.x;
     const uint16_t* row = w + (size_t) blockIdx.x * n_in;
     const uint32_t* weights2 = reinterpret_cast<const uint32_t*>(row);
     const float2* inputs2 = reinterpret_cast<const float2*>(x);
-    // the weights are constant data: the row's first pair is staged and the rest pulled into L2 before pdl_wait, so its
-    // bytes arrive during the previous kernel's tail (as in bf16_f32_mmvf_pair_kernel)
+    // the weights are constant data: the row's first pair is staged and remaining cachelines pulled into L2 before
+    // pdl_wait, so its bytes arrive during the previous kernel's tail
     const int npairs = n_in / 2;
     const uint32_t first_weight = t < npairs ? weights2[t] : 0u;
-    for (int pair = t + BLOCK_SIZE; pair < npairs; pair += BLOCK_SIZE)
-        asm volatile("prefetch.global.L2 [%0];" ::"l"(weights2 + pair));
+    for (int off = BLOCK_SIZE * 4 + t * 128; off < n_in * 2; off += BLOCK_SIZE * 128)
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(reinterpret_cast<const uint8_t*>(row) + off));
     pdl_wait();
+    pdl_launch_dependents();
     __shared__ float partials[32];
     if constexpr (BLOCK_SIZE > 32) {
         if (t < 32) partials[t] = 0.0f;
@@ -128,64 +149,151 @@ __global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t
     if (t == 0) y[blockIdx.x] = acc;
 }
 
-// the same kernel for up to 8 activation rows a token tile (blockIdx.y: tile, tokens 8 y ..) and R weight rows a block
+// the same kernel for up to NT activation rows a token tile (blockIdx.y: tile, tokens NT y ..) and R weight rows a block
 // (blockIdx.x: rows R x ..): each weight row is read once per tile and each activation row once per block, and every
 // (row, token) keeps its own accumulator with exactly the single-row kernel's order (pairs, two ordered FMAs, the same
 // warp and block reductions), so each output is bit-identical to a bf16_f32_mmvf_kernel launch of its own.
-template <int BLOCK_SIZE, int NT, int R, int Pairs = 0, bool Full = false>
-__global__ void bf16_f32_mmvf_multi_kernel(const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w,
+// VecW: 16-byte uint4 weight loads across 2 rows x 2 iterations per warp, shuffled back to each lane's exact pair.
+// x is non-__restrict__ because weights are staged and prefetched before pdl_wait.
+template <int BLOCK_SIZE, int NT, int R, int Pairs = 0, int ExactTok = 0, bool VecW = false>
+__global__ void bf16_f32_mmvf_multi_kernel(const float* x, int64_t ldx, const uint16_t* __restrict__ w,
                                           float* __restrict__ y, int64_t ldy, int n_in, int n_tok, int n_out) {
-    pdl_wait();
+    static_assert(!VecW || (R == 2 && Pairs > 0 && (Pairs % 2) == 0), "VecW requires R==2 and positive even Pairs");
+    static_assert(ExactTok >= 0 && ExactTok <= NT, "ExactTok must fit in NT");
     const int t = threadIdx.x;
     const int r0 = blockIdx.x * R, k0 = blockIdx.y * NT;
+    [[maybe_unused]] uint4 w_first = {};
+    [[maybe_unused]] uint32_t first_weight[R];
+    if constexpr (VecW) {
+        w_first = load_bf16_u4<BLOCK_SIZE>(w, r0, n_in, 0, t);
+        if constexpr (Pairs > 2) {
+            constexpr int start_bytes = 2 * BLOCK_SIZE * 4;
+            const int row_bytes = n_in * 2;
+            const int rem_lines = (row_bytes - start_bytes + 127) / 128;
+            for (int idx = t; idx < R * rem_lines; idx += BLOCK_SIZE) {
+                const int pr = idx / rem_lines, pl = idx % rem_lines;
+                asm volatile("prefetch.global.L2 [%0];" ::"l"(
+                    reinterpret_cast<const uint8_t*>(w + (size_t) (r0 + pr) * n_in) + start_bytes + pl * 128));
+            }
+        }
+    } else {
+        const int npairs = n_in / 2;
+        const int row_bytes = n_in * 2;
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            if (Pairs || r0 + r < n_out) {
+                const uint32_t* wr = reinterpret_cast<const uint32_t*>(w + (size_t) (r0 + r) * n_in);
+                first_weight[r] = t < npairs ? wr[t] : 0u;
+                for (int off = BLOCK_SIZE * 4 + t * 128; off < row_bytes; off += BLOCK_SIZE * 128)
+                    asm volatile("prefetch.global.L2 [%0];" ::"l"(reinterpret_cast<const uint8_t*>(wr) + off));
+            } else {
+                first_weight[r] = 0u;
+            }
+        }
+    }
+    pdl_wait();
+    pdl_launch_dependents();
     x += (size_t) k0 * ldx;
     y += (size_t) k0 * ldy;
-    n_tok = Full ? NT : min(n_tok - k0, NT);
+    const int nt = ExactTok ? ExactTok : min(n_tok - k0, NT);
     float acc[R][NT];
 #pragma unroll
     for (int r = 0; r < R; ++r)
 #pragma unroll
         for (int k = 0; k < NT; ++k) acc[r][k] = 0.0f;
-    // A full set of pairs per thread allows the next loads to run ahead of the two FMAs.
-    const int end = Pairs ? t + Pairs * BLOCK_SIZE : n_in / 2;
-    for (int pair = t; pair < end; pair += BLOCK_SIZE) {
-        if constexpr (NT > 8) {
-            // Keep R weight pairs in registers instead of NT activation pairs so R=2, NT=16 reads weights once.
-            float w0[R], w1[R];
+    if constexpr (VecW) {
+        const int lane = t & 31;
+        const int q_want = lane >> 2, sel = lane & 3;
 #pragma unroll
-            for (int r = 0; r < R; ++r) {
-                if (Pairs || r0 + r < n_out) {
-                    const uint32_t weight = reinterpret_cast<const uint32_t*>(w + (size_t) (r0 + r) * n_in)[pair];
-                    w0[r] = f32_from_bf16((uint16_t) weight);
-                    w1[r] = f32_from_bf16((uint16_t) (weight >> 16));
+        for (int g = 0; g < Pairs / 2; ++g) {
+            const uint4 wq = g == 0 ? w_first : load_bf16_u4<BLOCK_SIZE>(w, r0, n_in, g, t);
+#pragma unroll
+            for (int di = 0; di < 2; ++di) {
+                const int pair = (2 * g + di) * BLOCK_SIZE + t;
+                if constexpr (NT > 8) {
+                    float w0[R], w1[R];
+#pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        const uint32_t weight = shfl_u4_word(wq, 8 * (2 * r + di) + q_want, sel);
+                        w0[r] = f32_from_bf16((uint16_t) weight);
+                        w1[r] = f32_from_bf16((uint16_t) (weight >> 16));
+                    }
+#pragma unroll
+                    for (int k = 0; k < NT; ++k) {
+                        if (k >= nt) break;
+                        const float2 inv = reinterpret_cast<const float2*>(x + (size_t) k * ldx)[pair];
+#pragma unroll
+                        for (int r = 0; r < R; ++r) {
+                            acc[r][k] = __fmaf_rn(w0[r], inv.x, acc[r][k]);
+                            acc[r][k] = __fmaf_rn(w1[r], inv.y, acc[r][k]);
+                        }
+                    }
                 } else {
-                    w0[r] = w1[r] = 0.f;
+                    constexpr int kActive = ExactTok ? ExactTok : NT;
+                    float2 in[kActive];
+#pragma unroll
+                    for (int k = 0; k < kActive; ++k)
+                        in[k] = (ExactTok || k < nt) ? reinterpret_cast<const float2*>(x + (size_t) k * ldx)[pair]
+                                                     : make_float2(0.f, 0.f);
+#pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        const uint32_t weight = shfl_u4_word(wq, 8 * (2 * r + di) + q_want, sel);
+                        const float w0 = f32_from_bf16((uint16_t) weight), w1 = f32_from_bf16((uint16_t) (weight >> 16));
+#pragma unroll
+                        for (int k = 0; k < kActive; ++k) {
+                            acc[r][k] = __fmaf_rn(w0, in[k].x, acc[r][k]);
+                            acc[r][k] = __fmaf_rn(w1, in[k].y, acc[r][k]);
+                        }
+                    }
                 }
             }
-#pragma unroll
-            for (int k = 0; k < NT; ++k) {
-                if (k >= n_tok) break;
-                const float2 inv = reinterpret_cast<const float2*>(x + (size_t) k * ldx)[pair];
+        }
+    } else {
+        // A full set of pairs per thread allows the next loads to run ahead of the two FMAs.
+        const int end = Pairs ? t + Pairs * BLOCK_SIZE : n_in / 2;
+        for (int pair = t; pair < end; pair += BLOCK_SIZE) {
+            if constexpr (NT > 8) {
+                // Keep R weight pairs in registers instead of NT activation pairs so R=2, NT=16 reads weights once.
+                float w0[R], w1[R];
 #pragma unroll
                 for (int r = 0; r < R; ++r) {
-                    acc[r][k] = __fmaf_rn(w0[r], inv.x, acc[r][k]);
-                    acc[r][k] = __fmaf_rn(w1[r], inv.y, acc[r][k]);
+                    if (Pairs || r0 + r < n_out) {
+                        const uint32_t weight = pair == t ? first_weight[r]
+                                                          : reinterpret_cast<const uint32_t*>(w + (size_t) (r0 + r) * n_in)[pair];
+                        w0[r] = f32_from_bf16((uint16_t) weight);
+                        w1[r] = f32_from_bf16((uint16_t) (weight >> 16));
+                    } else {
+                        w0[r] = w1[r] = 0.f;
+                    }
                 }
-            }
-        } else {
-            float2 in[NT];
-#pragma unroll
-            for (int k = 0; k < NT; ++k)
-                in[k] = k < n_tok ? reinterpret_cast<const float2*>(x + (size_t) k * ldx)[pair] : make_float2(0.f, 0.f);
-#pragma unroll
-            for (int r = 0; r < R; ++r) {
-                if (!Pairs && r0 + r >= n_out) break;
-                const uint32_t weight = reinterpret_cast<const uint32_t*>(w + (size_t) (r0 + r) * n_in)[pair];
-                const float w0 = f32_from_bf16((uint16_t) weight), w1 = f32_from_bf16((uint16_t) (weight >> 16));
 #pragma unroll
                 for (int k = 0; k < NT; ++k) {
-                    acc[r][k] = __fmaf_rn(w0, in[k].x, acc[r][k]);
-                    acc[r][k] = __fmaf_rn(w1, in[k].y, acc[r][k]);
+                    if (k >= nt) break;
+                    const float2 inv = reinterpret_cast<const float2*>(x + (size_t) k * ldx)[pair];
+#pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        acc[r][k] = __fmaf_rn(w0[r], inv.x, acc[r][k]);
+                        acc[r][k] = __fmaf_rn(w1[r], inv.y, acc[r][k]);
+                    }
+                }
+            } else {
+                constexpr int kActive = ExactTok ? ExactTok : NT;
+                float2 in[kActive];
+#pragma unroll
+                for (int k = 0; k < kActive; ++k)
+                    in[k] = (ExactTok || k < nt) ? reinterpret_cast<const float2*>(x + (size_t) k * ldx)[pair]
+                                                 : make_float2(0.f, 0.f);
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    if (!Pairs && r0 + r >= n_out) break;
+                    const uint32_t weight = pair == t ? first_weight[r]
+                                                      : reinterpret_cast<const uint32_t*>(w + (size_t) (r0 + r) * n_in)[pair];
+                    const float w0 = f32_from_bf16((uint16_t) weight), w1 = f32_from_bf16((uint16_t) (weight >> 16));
+#pragma unroll
+                    for (int k = 0; k < kActive; ++k) {
+                        acc[r][k] = __fmaf_rn(w0, in[k].x, acc[r][k]);
+                        acc[r][k] = __fmaf_rn(w1, in[k].y, acc[r][k]);
+                    }
                 }
             }
         }
@@ -195,7 +303,7 @@ __global__ void bf16_f32_mmvf_multi_kernel(const float* __restrict__ x, int64_t 
     const float sum = mmvf_block_scatter<BLOCK_SIZE, P>(*reinterpret_cast<float(*)[P]>(flat));
     if (t < P) {
         const int r = t / NT, k = t % NT;
-        if (k < n_tok && r0 + r < n_out) y[(size_t) k * ldy + r0 + r] = sum;
+        if (k < nt && r0 + r < n_out) y[(size_t) k * ldy + r0 + r] = sum;
     }
 }
 
@@ -232,8 +340,16 @@ __global__ void __launch_bounds__(256, 2) bf16_f32_mmvf_x2048_kernel(const float
                                                                       const uint16_t* __restrict__ w, float* __restrict__ y,
                                                                       int64_t ldy, int n_tok, int n_out) {
     constexpr int NT = 8, PPT = 4, BS = 256, N_IN = 2048;
-    pdl_wait();
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int rbase = blockIdx.x * RB;
+    if (t < 128) {
+        const int pr = t >> 5, pl = t & 31;
+        if (rbase + pr < n_out)
+            asm volatile("prefetch.global.L2 [%0];" ::"l"(
+                reinterpret_cast<const uint8_t*>(w + (size_t) (rbase + pr) * N_IN) + pl * 128));
+    }
+    pdl_wait();
+    pdl_launch_dependents();
     const int k0 = blockIdx.y * NT;
     x += (size_t) k0 * ldx;
     y += (size_t) k0 * ldy;
@@ -245,7 +361,6 @@ __global__ void __launch_bounds__(256, 2) bf16_f32_mmvf_x2048_kernel(const float
         for (int k = 0; k < NT; ++k)
             in[ii][k] = k < n_tok ? reinterpret_cast<const float2*>(x + (size_t) k * ldx)[t + ii * BS] : make_float2(0.f, 0.f);
     __shared__ float partials[2][32][9];   // [group parity][item][warp], a row of nine: no bank conflicts either way
-    const int rbase = blockIdx.x * RB;
 #pragma unroll 1
     for (int g = 0; g < RB / 4; ++g) {
         const int r0 = rbase + g * 4;
@@ -295,7 +410,6 @@ __global__ void __launch_bounds__(256, 2) bf16_f32_mmvf_pair_x2048_kernel(const 
                                                                            float* __restrict__ y1, int64_t ldy1, int n1,
                                                                            int b0_count, int n_tok) {
     constexpr int NT = 8, PPT = 4, BS = 256, N_IN = 2048;
-    pdl_wait();
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int k0 = blockIdx.y * NT;
     const bool hi = (int) blockIdx.x >= b0_count;
@@ -304,6 +418,14 @@ __global__ void __launch_bounds__(256, 2) bf16_f32_mmvf_pair_x2048_kernel(const 
     float* const __restrict__ y = (hi ? y1 : y0) + (size_t) k0 * ldy;
     const int rbase = (hi ? (int) blockIdx.x - b0_count : (int) blockIdx.x) * RB;
     const int n_out = hi ? n1 : n0;
+    if (t < 128) {
+        const int pr = t >> 5, pl = t & 31;
+        if (rbase + pr < n_out)
+            asm volatile("prefetch.global.L2 [%0];" ::"l"(
+                reinterpret_cast<const uint8_t*>(w + (size_t) (rbase + pr) * N_IN) + pl * 128));
+    }
+    pdl_wait();
+    pdl_launch_dependents();
     x += (size_t) k0 * ldx;
     n_tok = min(n_tok - k0, NT);
     float2 in[PPT][NT];
@@ -353,8 +475,9 @@ __global__ void __launch_bounds__(256, 2) bf16_f32_mmvf_pair_x2048_kernel(const 
 // bf16_f32_mmvf_multi_kernel over two matrices of the same input width as one: rows [0, n0) are w0's into y0, rows
 // [n0, n0 + n1) w1's into y1, R rows a block.  Each (row, token) keeps the single-row kernel's order exactly, so every
 // output is bit-identical to its own bf16_f32_mmvf_kernel launch.
+// x is non-__restrict__ because weights are staged and prefetched before pdl_wait.
 template <int BLOCK_SIZE, int NT, int R>
-__global__ void bf16_f32_mmvf_pair_kernel(const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w0,
+__global__ void bf16_f32_mmvf_pair_kernel(const float* x, int64_t ldx, const uint16_t* __restrict__ w0,
                                          float* __restrict__ y0, int64_t ldy0, int n0, const uint16_t* __restrict__ w1,
                                          float* __restrict__ y1, int64_t ldy1, int n1, int n_in, int n_tok) {
     const int t = threadIdx.x;
@@ -368,17 +491,19 @@ __global__ void bf16_f32_mmvf_pair_kernel(const float* __restrict__ x, int64_t l
         const int g = min(r0 + r, n_out - 1);
         wr[r] = reinterpret_cast<const uint32_t*>(g < n0 ? w0 + (size_t) g * n_in : w1 + (size_t) (g - n0) * n_in);
     }
-    // the weights are constant data: each row's first pair is staged and the rest are pulled into L2 before pdl_wait, so
-    // the rows' bytes arrive during the previous kernel's tail
+    // the weights are constant data: each row's first pair is staged and remaining cachelines pulled into L2 before
+    // pdl_wait, so the rows' bytes arrive during the previous kernel's tail
     const int npairs = n_in / 2;
+    const int row_bytes = n_in * 2;
     uint32_t first_weight[R];
 #pragma unroll
     for (int r = 0; r < R; ++r) {
         first_weight[r] = t < npairs ? wr[r][t] : 0u;
-        for (int pair = t + BLOCK_SIZE; pair < npairs; pair += BLOCK_SIZE)
-            asm volatile("prefetch.global.L2 [%0];" ::"l"(wr[r] + pair));
+        for (int off = BLOCK_SIZE * 4 + t * 128; off < row_bytes; off += BLOCK_SIZE * 128)
+            asm volatile("prefetch.global.L2 [%0];" ::"l"(reinterpret_cast<const uint8_t*>(wr[r]) + off));
     }
     pdl_wait();
+    pdl_launch_dependents();
     float acc[R][NT];
 #pragma unroll
     for (int r = 0; r < R; ++r)
@@ -412,6 +537,35 @@ __global__ void bf16_f32_mmvf_pair_kernel(const float* __restrict__ x, int64_t l
             else y1[(size_t) (k0 + k) * ldy1 + (g - n0)] = sum;
         }
     }
+}
+
+template <int BS, int Pairs>
+void launch_mmvf_vec(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy, int n_in, int n_tok,
+                     int n_out, dim3 grid, bool one_tile16, cudaStream_t st) {
+    if (n_tok == 2)
+        launch_pdl(bf16_f32_mmvf_multi_kernel<BS, 2, 2, Pairs, 2, true>, grid, dim3(BS), 0, st, x, ldx, w, y, ldy, n_in,
+                   n_tok, n_out);
+    else if (n_tok == 3)
+        launch_pdl(bf16_f32_mmvf_multi_kernel<BS, 4, 2, Pairs, 3, true>, grid, dim3(BS), 0, st, x, ldx, w, y, ldy, n_in,
+                   n_tok, n_out);
+    else if (n_tok == 4)
+        launch_pdl(bf16_f32_mmvf_multi_kernel<BS, 4, 2, Pairs, 4, true>, grid, dim3(BS), 0, st, x, ldx, w, y, ldy, n_in,
+                   n_tok, n_out);
+    else if (n_tok == 5)
+        launch_pdl(bf16_f32_mmvf_multi_kernel<BS, 8, 2, Pairs, 5, true>, grid, dim3(BS), 0, st, x, ldx, w, y, ldy, n_in,
+                   n_tok, n_out);
+    else if (n_tok == 6)
+        launch_pdl(bf16_f32_mmvf_multi_kernel<BS, 8, 2, Pairs, 6, true>, grid, dim3(BS), 0, st, x, ldx, w, y, ldy, n_in,
+                   n_tok, n_out);
+    else if (n_tok == 8)
+        launch_pdl(bf16_f32_mmvf_multi_kernel<BS, 8, 2, Pairs, 8, true>, grid, dim3(BS), 0, st, x, ldx, w, y, ldy, n_in,
+                   n_tok, n_out);
+    else if (one_tile16)
+        launch_pdl(bf16_f32_mmvf_multi_kernel<BS, 16, 2, Pairs, 0, true>, grid, dim3(BS), 0, st, x, ldx, w, y, ldy,
+                   n_in, n_tok, n_out);
+    else
+        launch_pdl(bf16_f32_mmvf_multi_kernel<BS, 8, 2, Pairs, 0, true>, grid, dim3(BS), 0, st, x, ldx, w, y, ldy, n_in,
+                   n_tok, n_out);
 }
 
 int sm_count() {
@@ -470,13 +624,13 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
     else launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8, 2>, grid, dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, \
                     (int) n_out); \
     break
-    // The latent projections have complete pairs of output rows. Keep the single-token
-    // reduction geometry and specialize the longer dot only on a full token tile.
-    if (n_tok == 4 && n_in == 3072 && n_out == 768 && mmvf_block_size(n_in) == 256)
-        launch_pdl(bf16_f32_mmvf_multi_kernel<256, 4, 2, 6, true>, grid, dim3(256), 0, st, x, ldx, w, y, ldy,
-                   3072, n_tok, (int) n_out);
-    else if (n_tok <= 4 && n_in == 768 && n_out == 3072 && mmvf_block_size(n_in) == 192)
-        launch_pdl(bf16_f32_mmvf_multi_kernel<192, 4, 2, 2>, grid, dim3(192), 0, st, x, ldx, w, y, ldy, 768, n_tok, (int) n_out);
+    // Specialize 16-byte-aligned even-row projections at n_in == 3072 / 768 across verify and batch token counts
+    // (compile-time n_tok for 2..6 and 8, plus 16-byte uint4 weight loads with exact per-lane accumulation order).
+    const bool vec_ok = n_tok >= 2 && tiles <= 3 && (n_out & 1) == 0 && (reinterpret_cast<uintptr_t>(w) & 15u) == 0;
+    if (vec_ok && n_in == 3072 && mmvf_block_size(n_in) == 256)
+        launch_mmvf_vec<256, 6>(x, ldx, w, y, ldy, 3072, n_tok, (int) n_out, grid, one_tile16, st);
+    else if (vec_ok && n_in == 768 && mmvf_block_size(n_in) == 192)
+        launch_mmvf_vec<192, 2>(x, ldx, w, y, ldy, 768, n_tok, (int) n_out, grid, one_tile16, st);
     else switch (mmvf_block_size(n_in)) {
         MMVF_M(32); MMVF_M(64); MMVF_M(96); MMVF_M(128);
         MMVF_M(160); MMVF_M(192); MMVF_M(224); MMVF_M(256);

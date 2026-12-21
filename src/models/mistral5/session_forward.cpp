@@ -16,6 +16,7 @@
 #include "models/mistral5/prompt.hpp"
 
 #include <cmath>
+#include <cstdlib>
 #include <utility>
 
 namespace basalt::models::mistral5 {
@@ -155,8 +156,12 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
             gdp_scan(conv, ab, abw, st, gs_win_ + (size_t) b.state * sf, rows, s, w.go, stream_);
         }
     } else {
-        gdp_conv_prompt(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, ab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
-        gdp_gram(w.proj, P, ab, lab, rows, s, stream_);
+        if (rows >= 1024) {
+            gdp_conv_prompt_gram(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, ab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
+        } else {
+            gdp_conv_prompt(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, ab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
+            gdp_gram(w.proj, P, ab, lab, rows, s, stream_);
+        }
         gdp_scan_prompt(w.proj, P, ab, lab, st, st, rows, s, w.go, stream_);
     }
     const bool chunk = prompt_rows(rows);
@@ -230,19 +235,39 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
             // Collect all rows' top-k picks across score-buffer passes, then launch whole-row attention once for the chunk.
             // Deep contexts score and select in grouped 8,192-key slices so scores stay L2-resident across wider row batches.
             if (kb > g_.top_k) {
-                if (kb > 16384 && g_.top_k <= 8192 && w.top_scr && w.score_cap >= 8192 && kb <= (int64_t) 128 * 8192) {
+                constexpr int chunk_keys = kIdxScoreChunkKeys;
+                if (kb > 2 * chunk_keys && g_.top_k <= chunk_keys && w.top_scr && w.score_cap >= chunk_keys &&
+                    kb <= (int64_t) 128 * chunk_keys) {
                     const size_t top_cap = w.top_scr == static_cast<void*>(w.att)
                                                ? (size_t) w.R * (size_t) g_.n_head * (size_t) g_.head_dim * sizeof(float)
                                                : idx_topk_scratch_bytes(pass, g_.top_k, kb);
-                    int tpass = std::min(512, std::min(nrows, (int) (w.score_cap / 8192)));
+                    int tpass = std::min(512, std::min(nrows, (int) (w.score_cap / chunk_keys)));
                     if (tpass >= 32) tpass = (tpass / 32) * 32;
                     while (tpass > 32 && idx_topk_scratch_bytes(tpass, g_.top_k, kb) > top_cap) tpass -= 32;
                     if (idx_topk_scratch_bytes(tpass, g_.top_k, kb) > top_cap) tpass = std::min(nrows, pass);
+                    static const bool no_planar = [] {
+                        const char* v = std::getenv("BASALT_SDSA_NO_PLANAR");
+                        return v && v[0] == '1' && v[1] == '\0';
+                    }();
+                    IdxPlanarKeys planar;
+                    if (!no_planar && nrows >= 64 && prompt_->scratch_buf() && prompt_->scratch_bytes() > 256) {
+                        const size_t capacity = (prompt_->scratch_bytes() - 256) / kIdxRowBytes / chunk_keys * chunk_keys;
+                        const int count = (int) std::min((size_t) kb, capacity);
+                        if (count > 0) {
+                            auto* codes = static_cast<uint8_t*>(prompt_->scratch_buf());
+                            auto* scales = reinterpret_cast<float*>(codes + (size_t) count * kIdxDim);
+                            // Gather live keys once for all passes, between the dense products on stream_.
+                            prompt_->invalidate_lt_cache();
+                            idx_gather_keys_e4m3(sc.idx, idx_stride(sc), 0, count, codes, scales, stream_,
+                                                  pos + row0 + nrows - 1);
+                            planar = {codes, scales, 0, count};
+                        }
+                    }
                     for (int r0 = row0; r0 < row0 + nrows; r0 += tpass) {
                         const int n = std::min(tpass, row0 + nrows - r0);
                         idx_scores_topk_e4m3(q8 + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H,
                                              g_.top_k, sc, kb, w.scores, w.score_cap,
-                                             w.sel + (size_t) (r0 - row0) * g_.top_k, w.top_scr, stream_);
+                                             w.sel + (size_t) (r0 - row0) * g_.top_k, w.top_scr, stream_, planar);
                     }
                 } else {
                     for (int r0 = row0; r0 < row0 + nrows; r0 += pass) {
@@ -361,12 +386,19 @@ void Session::decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t*
                               w.ex_scr, w.ex_rows, stream_);
 }
 
-// A window's squared ReLU in place, its q8_1 codes in w.xq for the product after it.
+// A window's squared ReLU, its q8_1 codes in w.xq for the product after it (skip dead FP32 output write).
 void Session::glu(Work& w, float* h, int64_t n) {
-    relu2_q8_1(h, h, w.xq, n, g_.clamp, stream_);
+    relu2_q8_1(h, nullptr, w.xq, n, g_.clamp, stream_);
 }
 
 void Session::window_mlp(Work& w, const Mx8& up, const Mx8& down, int rows, bool xq) {
+    if (!prompt_rows(rows) && (up.K % 128) == 0 && (up.rows % 32) == 0 && g_.clamp > 0.0f) {
+        if (!xq) bk::native_quantize_q8_1(w.xf, w.xq, (int) up.K, rows, stream_);
+        // w.ffh is disjoint from w.xq and sized for FP32 rows (3.55x larger than Q8_1 blocks).
+        bk::native_mxfp8_mmvq_relu2_q8_1(up.w, w.xq, w.ffh, (int) up.K, (int) up.rows, rows, g_.clamp, stream_);
+        bk::native_mxfp8_mmvq(down.w, w.ffh, w.upd, (int) down.K, (int) down.rows, rows, stream_);
+        return;
+    }
     mx8(w, up, xq ? nullptr : w.xf, rows, w.ffh);
     glu(w, w.ffh, (int64_t) rows * up.rows);
     mx8(w, down, nullptr, rows, w.upd);

@@ -54,6 +54,7 @@ void stream_step(float* streams, const float* update, const float* update2, cons
 /// y = relu(cap tanh(x / cap))^2 over n values (the squared ReLU of the dense MLP and the shared expert).
 void relu2(const float* x, float* y, int64_t n, float cap, void* stream);
 /// relu2 and the q8_1 codes of y in `yq` (the bits of basalt::kernels::native_quantize_q8_1 of y); n a multiple of 32.
+/// `y` may be null when only the q8_1 codes are needed.
 void relu2_q8_1(const float* x, float* y, void* yq, int64_t n, float cap, void* stream);
 /// layernorm_rows of x [rows][width] (w, b, eps) directly to q8_1 blocks in out_q8 (bit-identical to
 /// basalt::kernels::layernorm_rows followed by basalt::kernels::native_quantize_q8_1); width a multiple of 32, at most 8192.
@@ -192,6 +193,9 @@ void gdp_conv_prep(const float* proj, int64_t ld, const float* w, const float* s
 /// Advance the convolution state and use history_floats(rows) scratch floats. At least conv - 1 rows.
 void gdp_conv_prompt(float* proj, int64_t ld, const float* w, float* state, int rows, const GdpShape& s,
                      float* history, float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias, void* stream);
+/// gdp_conv_prompt and gdp_gram in one pass over the projection rows (same bits, no second read of q and k).
+void gdp_conv_prompt_gram(float* proj, int64_t ld, const float* w, float* state, int rows, const GdpShape& s,
+                          float* history, float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias, void* stream);
 /// The recurrence over the call's rows in order from `state` (fp32 [heads][kGdpV][kGdpK]), the state after the last row
 /// into `state_out` (it may be `state`): each row decays the state by its decay, then for each step j moves it toward v_j
 /// along k_j by beta_j; the row's output is state . q / sqrt(kGdpK) into out [rows][heads][kGdpV] (null: none). conv and
@@ -312,12 +316,23 @@ void idx_topk_segs(const float* scores, int64_t ld, const int32_t* pos, int rows
                    int32_t* sel, void* scratch, const SdsaSeg* segs, int nseg, void* stream, int score_row0 = 0);
 /// Bytes of scratch for idx_topk with at most `rows` rows and `max_keys` keys: the candidates of a long row split over blocks.
 size_t idx_topk_scratch_bytes(int rows, int top_k, int64_t max_keys);
+inline constexpr int kIdxScoreChunkKeys = 8192;
+struct IdxPlanarKeys {
+    const uint8_t* codes = nullptr;
+    const float* scales = nullptr;
+    int k0 = 0, k1 = 0;
+};
+/// Gather from the indexer field of strided KV cells into 128-byte-aligned code and scale planes.
+/// When supplied, last_pos is a device pointer to the last live position. Keys beyond it are left untouched.
+void idx_gather_keys_e4m3(const void* idx, int64_t stride, int k0, int n_keys, void* dst_codes, float* dst_scales,
+                          void* stream, const int32_t* last_pos = nullptr);
 /// Score and select top_k keys in grouped 8,192-key slices: bitwise identical to idx_scores_e4m3 followed by idx_topk,
 /// using up to `score_cap` floats in `scores` (at least `rows * 8192`, capped for L2 residency) and `scratch` of at least
 /// idx_topk_scratch_bytes(rows, top_k, max_keys) bytes. Requires top_k <= 8192 and max_keys <= 128 * 8192.
+/// Whole chunks covered by the optional planes [k0, k1) use them in place of the strided indexer field.
 void idx_scores_topk_e4m3(const uint8_t* q8, const float* qw, const int32_t* pos, int rows, int heads, int top_k,
                           const SdsaCache& c, int64_t max_keys, float* scores, int64_t score_cap, int32_t* sel,
-                          void* scratch, void* stream);
+                          void* scratch, void* stream, IdxPlanarKeys planar = {});
 /// Bytes of attention scratch for `rows` rows attending to at most top_k of at most `max_keys` keys.
 size_t attn_scratch_bytes(int rows, int heads, int top_k, int64_t max_keys);
 /// Each row's attention over its keys (sel's top_k when pos[r] + 1 > top_k, else 0..pos[r]): q [rows][heads][256] at

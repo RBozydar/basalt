@@ -76,17 +76,16 @@ __device__ __forceinline__ void unpack16_to_smem(uint4 raw, __nv_bfloat16* dst) 
     *reinterpret_cast<uint4*>(dst + 8) = make_uint4(p2.x, p2.y, p3.x, p3.y);
 }
 
-// Single K/V staging buffer plus unioned s/p keeps static block smem below half of the 48 KiB carveout for 2 blocks/SM.
+// Single K/V staging buffer plus separate s/p keeps static block smem within half of 48 KiB (24,256 B <= 24,576 B)
+// for 2 blocks/SM while eliminating the CTA barrier that previously guarded union reuse.
 struct AttnSmem {
     __nv_bfloat16 kv[kAttnKeys][kKvLd];
-    union {
-        float s[2][kSdsaMaxHeads][kAttnKeys];
-        __nv_bfloat16 p[2][kSdsaMaxHeads][kPLd];
-    };
+    float s[2][kSdsaMaxHeads][kAttnKeys];
+    __nv_bfloat16 p[2][kSdsaMaxHeads][kPLd];
     float ks[2][kAttnKeys], vs[2][kAttnKeys];
     float m[kSdsaMaxHeads], l[kSdsaMaxHeads], alpha[kSdsaMaxHeads];
 };
-static_assert(sizeof(AttnSmem) <= 22528, "AttnSmem must fit 2 blocks per SM in 48 KiB static smem");
+static_assert(sizeof(AttnSmem) <= 24576, "AttnSmem must fit 2 blocks per SM in 48 KiB static smem");
 
 template <KvFmt F>
 struct RawTile {
@@ -323,7 +322,6 @@ __device__ void attend_tiles_stage(const float* __restrict__ q, int64_t ld_q, co
                 sv[e] = h < heads && kp + e < nt ? (sm.s[0][h][kp + e] + sm.s[1][h][kp + e]) * scale : -INFINITY;
                 mx = fmaxf(mx, sv[e]);
             }
-            __syncthreads();   // sm.s is read by all threads before sm.p reuses its union storage
 #pragma unroll
             for (int o2 = 8; o2; o2 >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o2));
             const float mo = sm.m[h], mn = fmaxf(mo, mx);

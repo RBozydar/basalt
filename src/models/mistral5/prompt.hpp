@@ -94,6 +94,9 @@ public:
     /// The device bytes the open buffers and staging hold (0 when not begun): room the prompt already took.
     uint64_t held_bytes() const;
     Work& work() { return *w_; }
+    void* scratch_buf() const { return lt_scratch_; }
+    size_t scratch_bytes() const { return lt_scratch_bytes_; }
+    void invalidate_lt_cache() const;
 
     /// The chunk's tokens (null: picture rows) and positions pos0.. to the work's io.
     void stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
@@ -135,6 +138,7 @@ private:
     bool restore_tier(cudaStream_t st, std::string& err);
     void free_all();
     uint64_t work_bytes(int R) const;
+    size_t dense_lt_bytes(int rows) const;
 
     Mistral5Model& m_;
     std::unique_ptr<Work> w_;
@@ -154,6 +158,8 @@ private:
     uint16_t *route_act_ = nullptr, *act_ = nullptr, *out_act_ = nullptr;
     void* blas_ = nullptr;                           // cublasHandle_t
     void* blas_ws_ = nullptr;
+    void* lt_scratch_ = nullptr;                     // transient dense MXFP8 cuBLASLt scratch (allocated in begin())
+    size_t lt_scratch_bytes_ = 0;
     ExpertBufs eb_;
     // the experts: [n_moe][n_expert] up and down matrix addresses; the staging of two layers' experts off the card
     const void** up_ptrs_ = nullptr;

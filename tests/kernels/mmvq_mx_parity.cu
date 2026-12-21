@@ -11,6 +11,7 @@
 //     build/mmvq_mx_parity [--bench]    --bench: decode GB/s (one and eight columns) and prompt TFLOPS at the model's shapes
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/q8_1_finite.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 
@@ -33,8 +34,10 @@ namespace {
 
 namespace mmq = basalt::prefill::mmq;
 using basalt::kernels::native_mmvq;
+using basalt::kernels::native_mxfp8_mmvq;
 using basalt::kernels::native_mxfp8_mmvq_grouped;
 using basalt::kernels::native_mxfp8_mmvq_pair;
+using basalt::kernels::native_mxfp8_mmvq_relu2_q8_1;
 using basalt::kernels::native_quantize_q8_1;
 
 int failures = 0;
@@ -245,7 +248,7 @@ void native_case(const Matrix& m, int max_cols, bool bench, uint64_t frozen = 0)
         }
     }
     bool same = true;
-    for (int T : {2, 3, 4, 6, 8, 9, 16, 17, 31, 33, 40}) {
+    for (int T : {2, 3, 4, 6, 8, 9, 16, 17, 20, 24, 25, 31, 33, 40}) {
         if (T > max_cols) continue;
         native_mmvq(m.type, d_w, d_q, d_y, n_in, n_out, T, s);
         const std::vector<float> y = host(d_y, (size_t) n_out * T);
@@ -779,6 +782,117 @@ void edge_scale_case() {
     cudaStreamDestroy(s);
 }
 
+__global__ void relu2_q8_1_ref_kernel(const float* x, uint8_t* __restrict__ yq, int64_t n, float cap) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float v = fmaxf(cap * tanhf(x[i] / cap), 0.0f);
+    const float r = __fmul_rn(v, v);
+    float amax = fabsf(r), sum = r;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    }
+    const float d = basalt::kernels::q8_1_finite(amax / 127.0f);
+    uint8_t* blk = yq + (i / 32) * 36;
+    blk[4 + (i & 31)] = (uint8_t) basalt::kernels::q8_1_quant(r, d, amax);
+    if ((i & 31) == 0) *reinterpret_cast<half2*>(blk) = basalt::kernels::q8_1_ds(d, sum);
+}
+
+void relu2_q8_1_case(int n_out, int n_in, uint32_t seed) {
+    constexpr int kMax = 25;
+    constexpr float cap = 16.0f;
+    const Matrix m = make_matrix(46, n_out, n_in, seed);
+    std::mt19937 rng(seed + 101);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> x((size_t) kMax * n_in);
+    for (float& f : x) f = nd(rng);
+    uint8_t* d_w = dev(m.bytes);
+    float* d_x = dev(x);
+    const size_t xq_row = basalt::kernels::native_q8_1_bytes(n_in, 1);
+    const size_t yq_row = basalt::kernels::native_q8_1_bytes(n_out, 1);
+    void *d_xq = nullptr, *d_yq = nullptr, *d_yq_ref = nullptr;
+    float *d_y = nullptr, *d_y1 = nullptr;
+    ck(cudaMalloc(&d_xq, xq_row * kMax), "malloc xq");
+    ck(cudaMalloc(&d_yq, yq_row * kMax), "malloc yq");
+    ck(cudaMalloc(&d_yq_ref, yq_row * kMax), "malloc yq_ref");
+    ck(cudaMalloc(&d_y, sizeof(float) * (size_t) n_out * kMax), "malloc y");
+    ck(cudaMalloc(&d_y1, sizeof(float) * (size_t) n_out), "malloc y1");
+    cudaStream_t s;
+    ck(cudaStreamCreate(&s), "stream");
+    native_quantize_q8_1(d_x, d_xq, n_in, kMax, s);
+    ck(cudaStreamSynchronize(s), "quantize");
+    std::vector<std::vector<float>> single(kMax);
+    for (int c = 0; c < kMax; ++c) {
+        native_mxfp8_mmvq(d_w, (const uint8_t*) d_xq + c * xq_row, d_y1, n_in, n_out, 1, s);
+        single[c] = host(d_y1, n_out);
+    }
+    bool ct3_same = true, relu2_same = true, pdl_same = true;
+    for (int M : {1, 4, 8, 16, 17, 20, 24, 25}) {
+        native_mxfp8_mmvq(d_w, d_xq, d_y, n_in, n_out, M, s);
+        if (M >= 17) {
+            const auto y = host(d_y, (size_t) n_out * M);
+            for (int c = 0; c < M && ct3_same; ++c)
+                ct3_same = std::memcmp(y.data() + (size_t) c * n_out, single[c].data(), sizeof(float) * n_out) == 0;
+        }
+        const int64_t total = (int64_t) n_out * M;
+        relu2_q8_1_ref_kernel<<<(unsigned) ((total + 255) / 256), 256, 0, s>>>(d_y, (uint8_t*) d_yq_ref, total, cap);
+        ck(cudaMemsetAsync(d_yq, 0xA5, yq_row * M, s), "poison yq");
+        native_mxfp8_mmvq_relu2_q8_1(d_w, d_xq, d_yq, n_in, n_out, M, cap, s);
+        const auto got = host((const uint8_t*) d_yq, yq_row * M);
+        const auto ref = host((const uint8_t*) d_yq_ref, yq_row * M);
+        relu2_same &= (got == ref);
+        if (M == 1 || M == 16 || M == 24) {
+            ck(cudaMemsetAsync(d_xq, 0, xq_row * M, s), "clear xq");
+            ck(cudaMemsetAsync(d_yq, 0, yq_row * M, s), "clear yq");
+            {
+                const basalt::kernels::PdlScope scope(true, true);
+                native_quantize_q8_1(d_x, d_xq, n_in, M, s);
+                native_mxfp8_mmvq_relu2_q8_1(d_w, d_xq, d_yq, n_in, n_out, M, cap, s);
+            }
+            ck(cudaStreamSynchronize(s), "pdl relu2");
+            pdl_same &= (host((const uint8_t*) d_yq, yq_row * M) == ref);
+        }
+    }
+    char what[160];
+    std::snprintf(what, sizeof what, "MXFP8 [%d x %d] CT=3 (M=17,20,24,25) bitwise equal to T=1", n_out, n_in);
+    check(ct3_same, what);
+    std::snprintf(what, sizeof what, "MXFP8 relu2_q8_1 [%d x %d] (M=1..25) bitwise vs mmvq+relu2_q8_1", n_out, n_in);
+    check(relu2_same && pdl_same, what);
+    cudaFree(d_w); cudaFree(d_x); cudaFree(d_xq); cudaFree(d_yq); cudaFree(d_yq_ref); cudaFree(d_y); cudaFree(d_y1);
+    cudaStreamDestroy(s);
+}
+
+void bench_mxfp8_decode(int n_out, int n_in, bool fused_relu2) {
+    constexpr int kMax = 24;
+    const Matrix m = make_matrix(46, n_out, n_in, 200 + (uint32_t) n_out + (uint32_t) n_in);
+    std::mt19937 rng(300 + n_in);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> x((size_t) kMax * n_in);
+    for (float& f : x) f = nd(rng);
+    uint8_t* d_w = dev(m.bytes);
+    float* d_x = dev(x);
+    void *d_xq = nullptr, *d_yq = nullptr;
+    float* d_y = nullptr;
+    ck(cudaMalloc(&d_xq, basalt::kernels::native_q8_1_bytes(n_in, kMax)), "malloc bxq");
+    ck(cudaMalloc(&d_yq, basalt::kernels::native_q8_1_bytes(n_out, kMax)), "malloc byq");
+    ck(cudaMalloc(&d_y, sizeof(float) * (size_t) n_out * kMax), "malloc by");
+    cudaStream_t s;
+    ck(cudaStreamCreate(&s), "bstream");
+    native_quantize_q8_1(d_x, d_xq, n_in, kMax, s);
+    ck(cudaStreamSynchronize(s), "bquant");
+    for (int T : {1, 4, 5, 8, 12, 16, 20, 24}) {
+        const double us = cold_us([&] {
+            if (fused_relu2) native_mxfp8_mmvq_relu2_q8_1(d_w, d_xq, d_yq, n_in, n_out, T, 16.0f, s);
+            else native_mxfp8_mmvq(d_w, d_xq, d_y, n_in, n_out, T, s);
+        }, s);
+        std::printf("  bench %-5s [%6d x %5d] T=%2d  %8.1f us  %7.1f GB/s of weights (L2 cold)\n",
+                    fused_relu2 ? "RELU2" : "MXFP8", n_out, n_in, T, us, (double) m.bytes.size() / (us * 1e3));
+    }
+    cudaFree(d_w); cudaFree(d_x); cudaFree(d_xq); cudaFree(d_yq); cudaFree(d_y);
+    cudaStreamDestroy(s);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -812,18 +926,19 @@ int main(int argc, char** argv) {
     pair_case(512, 256, 33, false);                               // 8-warp pair path across CT=1,2,4
     grouped_case(3, 64, 256, 40, false);
     grouped_case(8, 1024, 4096, 33, bench);
+    relu2_q8_1_case(4096, 3072, 26);   // Width == 3072, CT=1/2/3 + grid.y tiling
+    relu2_q8_1_case(256, 4096, 27);    // Width == 0, CT=1/2/3 + grid.y tiling
     if (bench) {
         native_case(make_matrix(46, 32768, 1280, 5), 1, true);
         native_case(make_matrix(46, 5120, 8192, 6), 1, true);
         native_case(make_matrix(46, 25600, 6144, 13), 1, true);  // multi-wave long-K (engram_kv shape)
         native_case(make_matrix(30, 129280, 5120, 7), 1, true);   // the output head
-        // Mistral 5 Nano's decode projections: gdp_in, gdp_out, shared up, shared down, sdsa qkv, dense up
-        native_case(make_matrix(46, 18432, 3072, 14), 1, true);
-        native_case(make_matrix(46, 3072, 1536, 15), 1, true);
-        native_case(make_matrix(46, 4096, 3072, 16), 1, true);
-        native_case(make_matrix(46, 3072, 4096, 17), 1, true);
-        native_case(make_matrix(46, 4608, 3072, 18), 1, true);
-        native_case(make_matrix(46, 12288, 3072, 19), 1, true);
+        // Decode dense MXFP8 projections across T=1..24 (C=1 and C=4 windows).
+        bench_mxfp8_decode(18432, 3072, false);
+        bench_mxfp8_decode(4096, 3072, false);
+        bench_mxfp8_decode(4096, 3072, true);
+        bench_mxfp8_decode(3072, 4096, false);
+        bench_mxfp8_decode(3072, 1536, false);
     }
     std::printf("prefill::mmq MXFP8 (FP8 block-scaled tensor cores, MXFP8 activations)\n");
     mmq_case(1280, 5120, 300, false);

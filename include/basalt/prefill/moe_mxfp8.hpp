@@ -80,8 +80,22 @@ struct Product {
     void* relu2_act = nullptr;
     int64_t relu2_rows = 0;
     float relu2_cap = 0.0f;
+    void* lt_scratch = nullptr;         ///< dense MXFP8 cuBLASLt (n == 1, FP32 or squared-ReLU, bounds {0, act_rows})
+    size_t lt_scratch_bytes = 0;        ///< bytes available in lt_scratch (at least dense_lt_scratch_bytes(w_rows, w_cols, act_rows))
 };
 
+/// Bytes of transient device scratch needed by the dense MXFP8 cuBLASLt fast path for a weight up to
+/// [max_w_rows x max_w_cols] and up to max_act_rows activation rows (unpacked codes, tiled scales and workspace).
+size_t dense_lt_scratch_bytes(int64_t max_w_rows, int64_t max_w_cols, int64_t max_act_rows);
+
+/// Invalidates any dense cuBLASLt weight-unpack cache entry bound to `lt_scratch` (null clears all entries).
+void invalidate_dense_lt_cache(const void* lt_scratch = nullptr);
+
+/// Returns false when the custom kernel is needed. Optional index reports the first strip's selected heuristic.
+bool try_run_dense_lt(const Product& p, void* stream, int* heuristic = nullptr);
+
 void run(const Product& p, void* stream);
+/// Force one W4 tile size for same-process parity and timing with the same 96-row plan.
+void run(const Product& p, void* stream, bool wide_w4);
 
 }  // namespace basalt::prefill::mxfp8

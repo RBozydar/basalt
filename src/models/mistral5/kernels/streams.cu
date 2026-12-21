@@ -244,13 +244,15 @@ __global__ void __launch_bounds__(kSplit * kThreads) step_rows_kernel(const Step
 }
 
 // y = relu(cap tanh(x / cap))^2 and its q8_1 codes: a warp a block of 32 values
-__global__ void relu2_q8_1_kernel(const float* __restrict__ x, float* __restrict__ y, Q81* __restrict__ yq, int64_t n,
+__global__ void relu2_q8_1_kernel(const float* x, float* __restrict__ y, Q81* __restrict__ yq, int64_t n,
                                   float cap) {
     bk::pdl_wait();
+    bk::pdl_launch_dependents();
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;   // n is a multiple of 32: only whole warps return
-    const float v = fmaxf(cap * tanhf(x[i] / cap), 0.0f), r = v * v;
-    y[i] = r;
+    const float v = fmaxf(cap * tanhf(x[i] / cap), 0.0f);
+    const float r = __fmul_rn(v, v);
+    if (y) y[i] = r;
     q8_1_put(r, yq, i);
 }
 

@@ -6,6 +6,45 @@
 
 namespace basalt::models::mistral5::kernel_test {
 
+inline bool test_conv_prompt_gram(int rows, const GdpShape& s, const float* w, const float* al, const float* dt) {
+    const int c = s.conv_cols(), p = c + s.out_cols(), a = s.heads * (1 + s.n + s.rec_n());
+    const auto x = seeded_uniform((size_t) rows * p, -1, 1, 71);
+    const auto h = seeded_uniform((size_t) (s.conv - 1) * c, -1, 1, 72);
+    const auto ab = seeded_uniform((size_t) rows * a, -2, 2, 74);
+    float *proj = dev(x), *state = dev(h), *records = dev(ab), *hist = zeros<float>(s.history_floats(rows));
+    float *fp = dev(x), *fs = dev(h), *fa = dev(ab), *fh = zeros<float>(s.history_floats(rows));
+    auto separate = [&] {
+        gdp_conv_prompt(proj, p, w, state, rows, s, hist, records, a, al, dt, nullptr);
+        gdp_gram(proj, p, records, a, rows, s, nullptr);
+    };
+    auto fused = [&] { gdp_conv_prompt_gram(fp, p, w, fs, rows, s, fh, fa, a, al, dt, nullptr); };
+    separate();
+    fused();
+    auto compare = [&](const char* name, const float* ref, const float* got, size_t count) {
+        const auto lhs = host(ref, count), rhs = host(got, count);
+        const size_t bytes = count * sizeof(float);
+        const bool same = std::memcmp(lhs.data(), rhs.data(), bytes) == 0;
+        const bool hashes = fnv1a64(lhs.data(), bytes) == fnv1a64(rhs.data(), bytes);
+        double diff = 0.;
+        for (size_t i = 0; i < count; ++i) diff = std::max(diff, std::abs((double) lhs[i] - rhs[i]));
+        std::printf("gdp_conv_prompt_gram N=%d rows=%d %s max abs %.17g hash %s\n",
+                    s.n, rows, name, diff, hashes ? "match" : "MISMATCH");
+        return same && hashes;
+    };
+    bool ok = compare("proj", proj, fp, x.size());
+    ok &= compare("state", state, fs, h.size());
+    ok &= compare("ab", records, fa, ab.size());
+    // Both paths start timing from the same prepared rows and advance their own in-place buffers.
+    const double a1 = time_us(separate), b1 = time_us(fused), b2 = time_us(fused), a2 = time_us(separate);
+    const double us = (a1 + a2) / 2, fused_us = (b1 + b2) / 2;
+    const double bytes = 2.0 * rows * c * sizeof(float);
+    std::printf("bench N=%d rows=%d gdp_conv_prompt + gdp_gram %.2f us (%.0f effective GB/s), "
+                "gdp_conv_prompt_gram %.2f us (%.0f effective GB/s), %.3fx\n",
+                s.n, rows, us, bytes / (us * 1000), fused_us, bytes / (fused_us * 1000), us / fused_us);
+    for (float* d : {proj, state, records, hist, fp, fs, fa, fh}) cudaFree(d);
+    return ok;
+}
+
 inline bool test_conv_prompt() {
     bool ok = true;
     for (int taps = 2; taps <= 9; ++taps) {
@@ -80,6 +119,7 @@ inline bool test_conv_prompt() {
             const double us = time_us(prep);
             const double bytes = 2.0 * r * c * sizeof(float);
             std::printf("bench gdp_conv_prompt %d rows x %d: %.2f us, %.0f effective GB/s\n", r, c, us, bytes / (us * 1000.0));
+            for (int rows : {600, 2048}) ok &= test_conv_prompt_gram(rows, s, w, al, dt);
         }
         for (float* d : {w, al, dt, proj, state, hist, ref, ar, at, sr, st, yr, yt}) cudaFree(d);
     }
