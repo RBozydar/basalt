@@ -401,6 +401,16 @@ __device__ void idx_scores_wide_stage(const void* __restrict__ q_ptr, const floa
         w_out[half] = live ? qw[(size_t) r * kIdxHeads + h] : 0.f;
         n_out[half] = live ? min((int64_t) pos[r] + 1, key_end) : 0;
     }
+    __syncthreads();
+    uint32_t qreg[kIdxDim / 32][4];
+#pragma unroll
+    for (int ks = 0; ks < kIdxDim / 32; ++ks) {
+        const int o0 = sw128(g, ks * 32 + 4 * t_lane), o1 = sw128(g, ks * 32 + 16 + 4 * t_lane);
+        qreg[ks][0] = *reinterpret_cast<const uint32_t*>(&sa[warp * 16 + g][o0]);
+        qreg[ks][1] = *reinterpret_cast<const uint32_t*>(&sa[warp * 16 + g + 8][o0]);
+        qreg[ks][2] = *reinterpret_cast<const uint32_t*>(&sa[warp * 16 + g][o1]);
+        qreg[ks][3] = *reinterpret_cast<const uint32_t*>(&sa[warp * 16 + g + 8][o1]);
+    }
     for (int ti = 0; ti < n_tiles; ++ti) {
         sdsa_cp_wait<0>();
         __syncthreads();
@@ -418,16 +428,11 @@ __device__ void idx_scores_wide_stage(const void* __restrict__ q_ptr, const floa
         for (int ks = 0; ks < kIdxDim / 32; ++ks) {
             const int o0 = sw128(g, ks * 32 + 4 * t_lane);
             const int o1 = sw128(g, ks * 32 + 16 + 4 * t_lane);
-            uint32_t a[4];
-            a[0] = *reinterpret_cast<const uint32_t*>(&sa[warp * 16 + g][o0]);
-            a[1] = *reinterpret_cast<const uint32_t*>(&sa[warp * 16 + g + 8][o0]);
-            a[2] = *reinterpret_cast<const uint32_t*>(&sa[warp * 16 + g][o1]);
-            a[3] = *reinterpret_cast<const uint32_t*>(&sa[warp * 16 + g + 8][o1]);
 #pragma unroll
             for (int j = 0; j < kScoreKeys / 8; ++j) {
                 const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sb[st][j * 8 + g][o0]);
                 const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sb[st][j * 8 + g][o1]);
-                mma_e4m3(acc[j], a, b0, b1);
+                mma_e4m3(acc[j], qreg[ks], b0, b1);
             }
         }
 #pragma unroll
@@ -828,7 +833,6 @@ void idx_scores_e4m3_segs(const uint8_t* q8, const float* qw, const int32_t* pos
     }
     check("idx_scores_e4m3_segs");
 }
-
 size_t idx_topk_scratch_bytes(int rows, int top_k, int64_t max_keys) {
     const int chunks = top_chunks(top_k, max_keys);
     if (chunks < 2 || rows <= 0) return 0;
@@ -836,12 +840,12 @@ size_t idx_topk_scratch_bytes(int rows, int top_k, int64_t max_keys) {
     if (chunk < top_k) return 0;
     const size_t listed =
         ((size_t) rows * chunks * ((size_t) top_k * sizeof(uint64_t) + sizeof(int)) + 255) & ~(size_t) 255;
-    if (chunks <= kTopMergeFan) return listed + 256;
+    const size_t bounds = top_k == 2048 ? (size_t) rows * sizeof(uint64_t) : 0;
+    if (chunks <= kTopMergeFan) return listed + bounds + 256;
     const int groups = (chunks + kTopMergeFan - 1) / kTopMergeFan;
     const size_t grouped = (size_t) rows * groups * ((size_t) top_k * sizeof(uint64_t) + sizeof(int));
-    return listed + grouped + 256;
+    return ((listed + grouped + 7) & ~(size_t) 7) + bounds + 256;
 }
-
 void idx_topk(const float* scores, int64_t ld, const int32_t* pos, int rows, int top_k, int64_t max_keys, int32_t* sel,
               void* scratch, void* stream) {
     if (rows <= 0 || max_keys <= top_k) return;
@@ -869,7 +873,6 @@ void idx_topk(const float* scores, int64_t ld, const int32_t* pos, int rows, int
     }
     check("idx_topk");
 }
-
 void idx_gather_keys_e4m3(const void* idx, int64_t stride, int k0, int n_keys, void* dst_codes, float* dst_scales,
                           void* stream, const int32_t* last_pos) {
     if (n_keys <= 0) return;
@@ -878,7 +881,6 @@ void idx_gather_keys_e4m3(const void* idx, int64_t stride, int k0, int n_keys, v
                    stride, k0, n_keys, static_cast<uint4*>(dst_codes), dst_scales, last_pos);
     check("idx_gather_keys_e4m3");
 }
-
 void idx_scores_topk_e4m3(const uint8_t* q8, const float* qw, const int32_t* pos, int rows, int heads, int top_k,
                           const SdsaCache& c, int64_t max_keys, float* scores, int64_t score_cap, int32_t* sel,
                           void* scratch, void* stream, IdxPlanarKeys planar) {
@@ -897,19 +899,21 @@ void idx_scores_topk_e4m3(const uint8_t* q8, const float* qw, const int32_t* pos
     const cudaStream_t st = (cudaStream_t) stream;
     const int64_t cs = idx_stride(c);
     const int chunks = (int) ((max_keys + kTopChunkKeys - 1) / kTopChunkKeys);
-    const int planar_begin = (planar.k0 + kTopChunkKeys - 1) / kTopChunkKeys;
-    const int planar_end = planar.k1 >= max_keys ? chunks : planar.k1 / kTopChunkKeys;
+    const int planar_begin = (planar.k0 + kTopChunkKeys - 1) / kTopChunkKeys, planar_end = planar.k1 >= max_keys ? chunks : planar.k1 / kTopChunkKeys;
     const bool has_planar = planar.codes && planar.scales && planar_begin < planar_end;
     const int max_g = (int) std::max<int64_t>(1, std::min(score_cap, kL2ScoreBudget) / ((int64_t) rows * kTopChunkKeys));
     auto* cand = static_cast<uint64_t*>(scratch);
     auto* count = reinterpret_cast<int*>(static_cast<uint8_t*>(scratch) + (size_t) rows * chunks * top_k * sizeof(uint64_t));
+    const size_t bound_bytes = top_k == 2048 ? (size_t) rows * sizeof(uint64_t) : 0;
+    auto* bounds = bound_bytes ? reinterpret_cast<unsigned long long*>(static_cast<uint8_t*>(scratch) +
+        idx_topk_scratch_bytes(rows, top_k, max_keys) - bound_bytes) : nullptr;
+    if (bounds) cudaMemsetAsync(bounds, 0, bound_bytes, st);
     const int64_t row_blocks = (rows + kScoreRows - 1) / kScoreRows;
     for (int ch0 = 0; ch0 < chunks;) {
         const bool use_planar = has_planar && ch0 >= planar_begin && ch0 < planar_end;
         const int limit = use_planar ? planar_end : (has_planar && ch0 < planar_begin ? planar_begin : chunks);
         const int g = std::min(max_g, limit - ch0);
-        const int64_t key_begin = (int64_t) ch0 * kTopChunkKeys;
-        const int64_t key_end = std::min<int64_t>(max_keys, (int64_t) (ch0 + g) * kTopChunkKeys);
+        const int64_t key_begin = (int64_t) ch0 * kTopChunkKeys, key_end = std::min<int64_t>(max_keys, (int64_t) (ch0 + g) * kTopChunkKeys);
         const int64_t offset = key_begin - planar.k0;
         const uint8_t* codes = use_planar ? planar.codes + offset * kIdxDim : c.idx + key_begin * cs;
         const float* scales = use_planar ? planar.scales + offset : nullptr;
@@ -920,10 +924,10 @@ void idx_scores_topk_e4m3(const uint8_t* q8, const float* qw, const int32_t* pos
         bk::launch_pdl(idx_scores_kernel<true>, grid, dim3(kScoreWarps * 32), 0, st, (const void*) q8, qw, pos, rows, top_k,
                        codes, use_planar ? kIdxDim : cs, scores, slice_ld, tpb, key_begin, key_end, scales);
         bk::launch_pdl(idx_topk_chunk_slice_kernel, dim3((unsigned) g, (unsigned) rows), dim3(kTopThreads), 0, st, scores,
-                       slice_ld, pos, top_k, ch0, kTopChunkKeys, chunks, cand, count);
+                       slice_ld, pos, top_k, ch0, kTopChunkKeys, chunks, cand, count, bounds);
         ch0 += g;
     }
-    launch_idx_topk_merge(pos, rows, top_k, kTopChunkKeys, chunks, scratch, sel, st);
+    launch_idx_topk_merge(pos, rows, top_k, kTopChunkKeys, chunks, scratch, sel, st, bounds != nullptr);
     check("idx_scores_topk_e4m3");
 }
 
@@ -936,7 +940,6 @@ void layernorm_q8_1(const float* x, const float* w, const float* b, int rows, in
                    static_cast<bk::Q81Fm*>(out_q8));
     check("layernorm_q8_1");
 }
-
 void idx_topk_segs(const float* scores, int64_t ld, const int32_t* pos, int rows, int top_k, int64_t max_keys,
                    int32_t* sel, void* scratch, const SdsaSeg* segs, int nseg, void* stream, int score_row0) {
     (void) segs;
@@ -958,7 +961,6 @@ int sdsa_pass_rows(int limit, void* stream) {
     const int full = limit / wave * wave;
     return full && (full - 1) / kScoreRows == (limit - 1) / kScoreRows ? full : limit;
 }
-
 void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
                       float scale, const SdsaCache& c, float* out, void* stream) {
     if (rows <= 0) return;
@@ -995,5 +997,4 @@ void sdsa_attend_q8_1(const float* q, int64_t ld_q, const int32_t* pos, const in
     launch_sdsa_attend<true>(q, ld_q, pos, sel, rows, heads, top_k, scale, c, max_keys, scratch, nullptr,
                              static_cast<bk::Q81Fm*>(out_q8), stream, row_kv);
 }
-
 }  // namespace basalt::models::mistral5

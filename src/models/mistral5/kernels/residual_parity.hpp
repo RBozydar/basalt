@@ -74,9 +74,82 @@ inline void test_residual(void (*expect)(bool, const char*)) {
     stream_step(d_st + (size_t) 3 * kStreams * W, nullptr, nullptr, nullptr, nullptr, mf, &one, 1, eps, 1, W, nullptr);
     const auto o_one = host(d_o1, W);
     expect(std::equal(o_one.begin(), o_one.end(), a0.begin() + (size_t) 3 * W), "stream_step: a row alone is bitwise the call");
-    const double us = time_us([&] { stream_step(d_st, d_up, d_up2, d_wl, d_rl, mf, rd, 2, eps, 4, W, nullptr); }, 200);
-    const size_t bytes = (4 * W * (2 * kStreams + 4) + 2 * W + 4 * kStreams) * sizeof(float) + (4 * W / 32) * 36;
-    std::printf("bench stream_step write + 2 reads + q8_1, 4 rows: %.2f us %.1f GB/s\n", us, bytes / (us * 1000));
+    // WRITE=false, READS=2 and WRITE=true, READS=0 and rd.out==nullptr with rd.out_q!=nullptr
+    {
+        float* d_st0 = dev(st);
+        stream_step(d_st0, d_up, d_up2, d_wl, d_rl, mf, nullptr, 0, eps, R, W, nullptr);
+        expect(host(d_st0, st.size()) == st_got, "stream_step: READS=0 write matches READS=2 streams bitwise");
+        float *d_r0 = zeros<float>((size_t) R * W), *d_r1 = zeros<float>((size_t) R * W);
+        uint8_t* d_q0 = zeros<uint8_t>(qb);
+        StreamRead rw2[2] = {rd[0], rd[1]};
+        rw2[0].out = d_r0; rw2[1].out = d_r1; rw2[1].out_q = d_q0;
+        stream_step(d_st0, nullptr, nullptr, nullptr, nullptr, mf, rw2, 2, eps, R, W, nullptr);
+        expect(host(d_r0, (size_t) R * W) == a0 && host(d_r1, (size_t) R * W) == a1 && host(d_q0, qb) == codes,
+               "stream_step: WRITE=false READS=2 matches bitwise");
+        cudaMemset(d_q0, 0xA5, qb);
+        StreamRead rnull = rd[1];
+        rnull.out = nullptr; rnull.out_q = d_q0;
+        cudaMemcpy(d_st0, st.data(), st.size() * sizeof(float), cudaMemcpyHostToDevice);
+        stream_step(d_st0, d_up, d_up2, d_wl, d_rl, mf, &rnull, 1, eps, R, W, nullptr);
+        expect(host(d_st0, st.size()) == st_got && host(d_q0, qb) == codes,
+               "stream_step: rd.out==nullptr with out_q matches bitwise");
+        cudaFree(d_st0); cudaFree(d_r0); cudaFree(d_r1); cudaFree(d_q0);
+    }
+    for (int br : {1, 4, 24}) {
+        float *bs = dev(rnd((size_t) br * kStreams * W, -2, 2, 61 + br)), *bu = dev(rnd((size_t) br * W, -1, 1, 71 + br));
+        float *bu2 = dev(rnd((size_t) br * W, -1, 1, 81 + br)), *bo0 = zeros<float>((size_t) br * W), *bo1 = zeros<float>((size_t) br * W);
+        uint8_t* bq = zeros<uint8_t>((size_t) br * W / 32 * 36);
+        StreamRead brd[2] = {rd[0], rd[1]};
+        brd[0].out = bo0; brd[1].out = bo1; brd[1].out_q = bq;
+        const double us = time_us([&] { stream_step(bs, bu, bu2, d_wl, d_rl, mf, brd, 2, eps, br, W, nullptr); }, 200);
+        const size_t bytes = ((size_t) br * W * (2 * kStreams + 4) + 2 * W + 4 * kStreams) * sizeof(float) + ((size_t) br * W / 32) * 36;
+        std::printf("bench stream_step write + 2 reads + q8_1, %2d rows: %.2f us %.1f GB/s\n", br, us, bytes / (us * 1000));
+        StreamRead br1 = brd[1];
+        br1.out = nullptr;
+        const double us1 = time_us([&] { stream_step(bs, bu, nullptr, d_wl, d_rl, mf, &br1, 1, eps, br, W, nullptr); }, 200);
+        const size_t bytes1 = ((size_t) br * W * (2 * kStreams + 1) + W + 3 * kStreams) * sizeof(float) + ((size_t) br * W / 32) * 36;
+        std::printf("bench stream_step write + 1 read (null out, q8_1), %2d rows: %.2f us %.1f GB/s\n", br, us1, bytes1 / (us1 * 1000));
+        cudaFree(bs); cudaFree(bu); cudaFree(bu2); cudaFree(bo0); cudaFree(bo1); cudaFree(bq);
+    }
+
+    // Bitwise parity across decode (1, 4, 16, 24) and prefill (256, 2048) row counts at W = 3072.
+    {
+        const int RMAX = 2048;
+        auto s2k = rnd((size_t) RMAX * kStreams * W, -2, 2, 91), u2k = rnd((size_t) RMAX * W, -1, 1, 92);
+        auto u2k2 = rnd((size_t) RMAX * W, -1, 1, 93);
+        float *ds_ref = dev(s2k), *ds_tst = dev(s2k), *du_a = dev(u2k), *du_b = dev(u2k2);
+        float *do0_ref = zeros<float>((size_t) RMAX * W), *do1_ref = zeros<float>((size_t) RMAX * W);
+        float *do0_tst = zeros<float>((size_t) RMAX * W), *do1_tst = zeros<float>((size_t) RMAX * W);
+        const size_t q2k = (size_t) RMAX * W / 32 * 36;
+        uint8_t *dq_ref = zeros<uint8_t>(q2k), *dq_tst = zeros<uint8_t>(q2k);
+        StreamRead rref[2] = {rd[0], rd[1]};
+        rref[0].out = do0_ref; rref[1].out = do1_ref; rref[1].out_q = dq_ref;
+        stream_step(ds_ref, du_a, du_b, d_wl, d_rl, mf, rref, 2, eps, RMAX, W, nullptr);
+        const auto h_st_ref = host(ds_ref, s2k.size()), h_o0_ref = host(do0_ref, (size_t) RMAX * W), h_o1_ref = host(do1_ref, (size_t) RMAX * W);
+        const auto h_q_ref = host(dq_ref, q2k);
+        bool all_same = true;
+        for (int rc : {1, 4, 16, 24, 256}) {
+            cudaMemcpy(ds_tst, s2k.data(), (size_t) rc * kStreams * W * sizeof(float), cudaMemcpyHostToDevice);
+            StreamRead rt[2] = {rd[0], rd[1]};
+            rt[0].out = do0_tst; rt[1].out = do1_tst; rt[1].out_q = dq_tst;
+            stream_step(ds_tst, du_a, du_b, d_wl, d_rl, mf, rt, 2, eps, rc, W, nullptr);
+            const auto hs = host(ds_tst, (size_t) rc * kStreams * W), h0 = host(do0_tst, (size_t) rc * W), h1 = host(do1_tst, (size_t) rc * W);
+            const auto hq = host(dq_tst, (size_t) rc * W / 32 * 36);
+            all_same &= std::equal(hs.begin(), hs.end(), h_st_ref.begin()) &&
+                        std::equal(h0.begin(), h0.end(), h_o0_ref.begin()) &&
+                        std::equal(h1.begin(), h1.end(), h_o1_ref.begin()) &&
+                        std::equal(hq.begin(), hq.end(), h_q_ref.begin());
+        }
+        expect(all_same, "stream_step: rows=1,4,16,24,256 match rows=2048 bitwise at W=3072");
+        namespace mx = basalt::prefill::mxfp8;
+        uint8_t* d_mx = zeros<uint8_t>(mx::act_bytes(RMAX, W));
+        StreamRead rmx{d_lg, d_w, nullptr, nullptr, d_mx};
+        const double us_mx = time_us([&] { stream_step(ds_ref, du_a, du_b, d_wl, d_rl, mf, &rmx, 1, eps, RMAX, W, nullptr); }, 40);
+        const size_t b_mx = ((size_t) RMAX * W * (2 * kStreams + 2) + W) * sizeof(float) + mx::act_bytes(RMAX, W);
+        std::printf("bench stream_step prefill write + 1 MXFP8 read, 2048 rows: %.2f us %.1f GB/s\n", us_mx, b_mx / (us_mx * 1000));
+        cudaFree(d_mx); cudaFree(ds_ref); cudaFree(ds_tst); cudaFree(du_a); cudaFree(du_b);
+        cudaFree(do0_ref); cudaFree(do1_ref); cudaFree(do0_tst); cudaFree(do1_tst); cudaFree(dq_ref); cudaFree(dq_tst);
+    }
 
     for (int WB : {3072, 4096}) {   // prompt rows must match windows at both widths
         const int RB = 512;

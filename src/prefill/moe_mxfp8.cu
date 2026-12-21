@@ -230,6 +230,7 @@ __global__ void swiglu_clamped_mxfp8_kernel(const float* __restrict__ gate, cons
 
 struct GemmArgs {
     const uint8_t* base;
+    const uint8_t* w_scales;   // non-null for planar MXFP8 weights (n == 1): scales [w_rows][w_cols / 32]
     const unsigned long long* blobs;
     size_t stride, w_off;
     const uint8_t* a_codes;
@@ -291,7 +292,7 @@ template <bool GATHER, bool SWIGLU, bool W4, bool FULL = false>
 __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, const int32_t* tok_s, int ntiles,
                                            int brow0, int cnt, int first, const uint8_t* a_codes,
                                            const uint8_t* a_scales, int w_cols, const uint8_t* w_src,
-                                           size_t row_bytes, int rb, int half) {
+                                           const uint8_t* w_scales, size_t row_bytes, int rb, int half) {
     constexpr int BT = W4 ? kBT4 : kBT;
     constexpr int Tile = BT / 2;
     constexpr int ACodeBytes = BT * kBK;
@@ -332,6 +333,19 @@ __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, con
             const uint8_t* src_al =
                 reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(src) & ~(uintptr_t) 15);
             cp_async16(bs + row * Stride + part * 16, src_al + part * 16);
+        }
+    } else if (w_scales) {
+        // Planar MXFP8: 4 scale bytes at offset 0 and 128 aligned code bytes at offset 16..143 of each 144B SMEM row.
+        if ((int) threadIdx.x < kBR) {
+            const int g_row = b_row<SWIGLU>(rb, (int) threadIdx.x, half);
+            cp_async4(bs + (int) threadIdx.x * Stride,
+                      w_scales + (size_t) g_row * (size_t) (w_cols >> 5) + (size_t) kt * 4);
+        }
+        for (int i = (int) threadIdx.x; i < kBR * 8; i += kThreads) {
+            const int row = i >> 3, part = i & 7;
+            const int g_row = b_row<SWIGLU>(rb, row, half);
+            cp_async16(bs + row * Stride + 16 + (part << 4),
+                       w_src + (size_t) g_row * (size_t) w_cols + (size_t) kt * kBK + (part << 4));
         }
     } else {
         for (int i = threadIdx.x; i < kBR * copies; i += kThreads) {
@@ -474,7 +488,8 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
         auto stages = [&]<bool Full>() {
             auto load = [&](int kt) {
                 load_stage<GATHER, false, true, Full>(kt & 1, kt, smem, tok_s, ntiles, brow0, cnt, first,
-                                                     a.a_codes, a.a_scales, a.w_cols, w_src, row_bytes, rb, a.half);
+                                                     a.a_codes, a.a_scales, a.w_cols, w_src, nullptr, row_bytes, rb,
+                                                     a.half);
                 cp_commit();
             };
             if (nkt > 0) load(0);
@@ -571,19 +586,21 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
         if (full_tile) epilogue_w4.template operator()<true>();
         else           epilogue_w4.template operator()<false>();
     } else {
-        unsigned b_base_mod16[4];
+        unsigned b_base_mod16[4] = {};
+        if (!a.w_scales) {
 #pragma unroll
-    for (int r = 0; r < 4; ++r) {
-        const int sr = b_tile_row<SWIGLU>(warp_n, r) + group;
-        const uint8_t* base_row = w_src + (size_t) b_row<SWIGLU>(rb, sr, a.half) * row_bytes;
-        b_base_mod16[r] = (unsigned) (reinterpret_cast<uintptr_t>(base_row) & 15u);
-    }
+            for (int r = 0; r < 4; ++r) {
+                const int sr = b_tile_row<SWIGLU>(warp_n, r) + group;
+                const uint8_t* base_row = w_src + (size_t) b_row<SWIGLU>(rb, sr, a.half) * row_bytes;
+                b_base_mod16[r] = (unsigned) (reinterpret_cast<uintptr_t>(base_row) & 15u);
+            }
+        }
 
 #pragma unroll
     for (int s0 = 0; s0 < NS - 1; ++s0) {
         if (s0 < nkt)
             load_stage<GATHER, SWIGLU, false>(s0, s0, smem, tok_s, ntiles, brow0, cnt, first, a.a_codes, a.a_scales,
-                                              a.w_cols, w_src, row_bytes, rb, a.half);
+                                              a.w_cols, w_src, a.w_scales, row_bytes, rb, a.half);
         cp_commit();
     }
 
@@ -593,7 +610,7 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
         __syncthreads();
         if (kt + 1 < nkt) {
             load_stage<GATHER, SWIGLU, false>((kt + 1) % NS, kt + 1, smem, tok_s, ntiles, brow0, cnt, first,
-                                              a.a_codes, a.a_scales, a.w_cols, w_src, row_bytes, rb, a.half);
+                                              a.a_codes, a.a_scales, a.w_cols, w_src, a.w_scales, row_bytes, rb, a.half);
             cp_commit();
         }
 
@@ -612,9 +629,9 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
 #pragma unroll
             for (int r = 0; r < 4; ++r) {
                 const int sr = b_tile_row<SWIGLU>(warp_n, r) + group;
-                const int pad = (int) ((b_base_mod16[r] + kt * kBlockBytes) & 15u);
+                const int pad = a.w_scales ? 0 : (int) ((b_base_mod16[r] + kt * kBlockBytes) & 15u);
                 const uint8_t* p = bs + sr * kBRowStride + pad;
-                bp[r] = p + 4;
+                bp[r] = p + (a.w_scales ? 16 : 4);
                 const unsigned v = *reinterpret_cast<const uint32_t*>(p);
                 sfb[r] = v & ~__vcmpeq4(v, 0xffffffffu);
             }
@@ -894,6 +911,13 @@ void run(const Product& p, void* stream) {
     }
     GemmArgs a{};
     a.base = p.base;
+    if (p.w_planar) {
+        if (p.w_mxfp4 || p.n != 1 || p.blobs != nullptr || !p.base) {
+            basalt::log::error("basalt", "prefill mxfp8: planar weights require a single MXFP8 matrix");
+            std::exit(1);
+        }
+        a.w_scales = p.base + p.w_off + (size_t) p.w_rows * (size_t) p.w_cols;
+    }
     a.blobs = p.blobs;
     a.stride = p.stride;
     a.w_off = p.w_off;

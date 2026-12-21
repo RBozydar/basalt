@@ -4,6 +4,10 @@
 #include "basalt/models/mistral5/kernels.hpp"
 #include "kernel_test.hpp"
 
+namespace basalt::models::mistral5 {
+void gdp_scan_prompt_two_warps_test(const float*, int64_t, const float*, int64_t, const float*, float*, int,
+                                   const GdpShape&, float*, void*);
+}
 namespace basalt::models::mistral5::kernel_test {
 
 inline bool test_conv_prompt_gram(int rows, const GdpShape& s, const float* w, const float* al, const float* dt) {
@@ -34,6 +38,21 @@ inline bool test_conv_prompt_gram(int rows, const GdpShape& s, const float* w, c
     bool ok = compare("proj", proj, fp, x.size());
     ok &= compare("state", state, fs, h.size());
     ok &= compare("ab", records, fa, ab.size());
+    if (rows == 2048 && s.heads == 24 && s.n == 3) {
+        const size_t sn = (size_t) s.out_cols() * kGdpK, yn = (size_t) rows * s.out_cols();
+        float *initial = dev(seeded_uniform(sn, -0.1f, 0.1f, 77)), *sr = zeros<float>(sn), *sg = zeros<float>(sn);
+        float *yr = zeros<float>(yn), *yg = zeros<float>(yn);
+        auto scan = [&] { gdp_scan_prompt(proj, p, records, a, initial, sr, rows, s, yr, nullptr); };
+        auto candidate = [&] { gdp_scan_prompt_two_warps_test(proj, p, records, a, initial, sg, rows, s, yg, nullptr); };
+        scan();
+        candidate();
+        ok &= compare("scan state", sr, sg, sn);
+        ok &= compare("scan output", yr, yg, yn);
+        const double a1 = time_us(scan), b1 = time_us(candidate), b2 = time_us(candidate), a2 = time_us(scan);
+        std::printf("bench gdp_scan_prompt heads=24 rows=2048 96 CTAs %.2f us, 192 CTAs %.2f us\n",
+                    (a1 + a2) / 2, (b1 + b2) / 2);
+        for (float* d : {initial, sr, sg, yr, yg}) cudaFree(d);
+    }
     // Both paths start timing from the same prepared rows and advance their own in-place buffers.
     const double a1 = time_us(separate), b1 = time_us(fused), b2 = time_us(fused), a2 = time_us(separate);
     const double us = (a1 + a2) / 2, fused_us = (b1 + b2) / 2;

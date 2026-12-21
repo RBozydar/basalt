@@ -74,6 +74,7 @@ struct Product {
     float gate_softcap = 0.0f;          ///< > 0: cg * tanh(g / cg) * sigmoid(g) * cu * tanh(u / cu)
     float up_softcap = 0.0f;
     bool w_mxfp4 = false;               ///< the weights in MXFP4 blocks (17 bytes a 32 values), the plain product only
+    bool w_planar = false;              ///< planar MXFP8 weights (n == 1): E4M3 codes [w_rows][w_cols], then UE8M0 scales [w_rows][w_cols / 32]
     /// The plain product's rows through the squared ReLU with a tanh soft clamp, h = max(c tanh(y / c), 0)^2 (c =
     /// relu2_cap), rounded into MXFP8 activation planes of `relu2_rows` rows of w_rows values (act_bytes(relu2_rows,
     /// w_rows)) in place of dst: the same planes as the FP32 rows followed by quantize_tokens.
@@ -81,12 +82,12 @@ struct Product {
     int64_t relu2_rows = 0;
     float relu2_cap = 0.0f;
     void* lt_scratch = nullptr;         ///< dense MXFP8 cuBLASLt (n == 1, FP32 or squared-ReLU, bounds {0, act_rows})
-    size_t lt_scratch_bytes = 0;        ///< bytes available in lt_scratch (at least dense_lt_scratch_bytes(w_rows, w_cols, act_rows))
+    size_t lt_scratch_bytes = 0;        ///< bytes available in lt_scratch (at least dense_lt_scratch_bytes(w_rows, w_cols, act_rows, w_planar))
 };
 
 /// Bytes of transient device scratch needed by the dense MXFP8 cuBLASLt fast path for a weight up to
-/// [max_w_rows x max_w_cols] and up to max_act_rows activation rows (unpacked codes, tiled scales and workspace).
-size_t dense_lt_scratch_bytes(int64_t max_w_rows, int64_t max_w_cols, int64_t max_act_rows);
+/// [max_w_rows x max_w_cols] and up to max_act_rows activation rows (unpacked codes unless w_planar, tiled scales, and workspace).
+size_t dense_lt_scratch_bytes(int64_t max_w_rows, int64_t max_w_cols, int64_t max_act_rows, bool w_planar = false);
 
 /// Invalidates any dense cuBLASLt weight-unpack cache entry bound to `lt_scratch` (null clears all entries).
 void invalidate_dense_lt_cache(const void* lt_scratch = nullptr);

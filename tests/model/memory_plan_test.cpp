@@ -4,6 +4,7 @@
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/memory_plan.hpp"
+#include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/models/qwen4exp/decode/gdn_split_plan.hpp"
 #include "peer_keep.hpp"
 
@@ -251,6 +252,15 @@ public:
 }  // namespace
 
 int main() {
+    // Eight SDSA layers and one draft layer, each with a separately aligned index row.
+    namespace m5 = basalt::models::mistral5;
+    constexpr size_t idx = (m5::kIdxRowBytes + 15) / 16 * 16;
+    for (auto fmt : {m5::KvFmt::Fp8, m5::KvFmt::Int8}) {
+        const size_t row = m5::kv_row_bytes(fmt) + idx;
+        CHECK(8 * row == 5376);
+        CHECK(9 * row == 6048);
+        CHECK((m5::kv_row_bytes(m5::KvFmt::Bf16) + idx - row) * (1ull << 20) == 496 * kMiB);
+    }
     // a cudaMalloc's device memory: whole 2 MiB pages past 1 MiB, 512-byte steps of shared pages below
     CHECK(basalt::core::cuda_malloc_bytes(4) == 512 && basalt::core::cuda_malloc_bytes(513) == 1024);
     CHECK(basalt::core::cuda_malloc_bytes(1ull << 20) == 1ull << 20 && basalt::core::cuda_malloc_bytes((1ull << 20) + 1) == 2ull << 20);

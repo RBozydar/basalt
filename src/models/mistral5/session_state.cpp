@@ -6,6 +6,7 @@
 #include "models/mistral5/session_internal.hpp"
 
 #include "basalt/core/conversation_cache.hpp"
+#include "basalt/core/conversation_stream.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
@@ -205,6 +206,7 @@ model::Result Session::running_restored(int64_t pos, const uint8_t*) {
 Session::CellStage::~CellStage() { release(); }
 
 void Session::CellStage::release() {
+    bytes = 0;
     for (int i = 0; i < 2; ++i) {
         if (ev[i]) {
             (void) cudaEventDestroy(ev[i]);
@@ -218,22 +220,29 @@ void Session::CellStage::release() {
 }
 
 bool Session::CellStage::ensure() {
-    if (buf[0] && buf[1] && ev[0] && ev[1]) return true;
-    for (int i = 0; i < 2; ++i) {
-        if (!buf[i] && cudaHostAlloc((void**) &buf[i], kBufBytes, cudaHostAllocDefault) != cudaSuccess) {
-            buf[i] = nullptr;
-            (void) cudaGetLastError();
-            release();
-            return false;
+    if (bytes) return true;
+    for (size_t size : {16u << 20, 4u << 20, 2u << 20}) {
+        int i = 0;
+        for (; i < 2; ++i) {
+            if (cudaHostAlloc((void**) &buf[i], size, cudaHostAllocDefault) != cudaSuccess) {
+                buf[i] = nullptr;
+                (void) cudaGetLastError();
+                break;
+            }
+            if (cudaEventCreateWithFlags(&ev[i], cudaEventDisableTiming) != cudaSuccess) {
+                ev[i] = nullptr;
+                (void) cudaGetLastError();
+                release();
+                return false;
+            }
         }
-        if (!ev[i] && cudaEventCreateWithFlags(&ev[i], cudaEventDisableTiming) != cudaSuccess) {
-            ev[i] = nullptr;
-            (void) cudaGetLastError();
-            release();
-            return false;
+        if (i == 2) {
+            bytes = size;
+            return true;
         }
+        release();
     }
-    return true;
+    return false;
 }
 
 model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
@@ -264,7 +273,7 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
             k.k.visit(0, total, [&](uint8_t* p, size_t n, size_t at) {
                 size_t done = 0;
                 while (done < n) {
-                    const size_t piece = std::min(CellStage::kBufBytes, n - done);
+                    const size_t piece = std::min(cell_stage_.bytes, n - done);
                     chunks.push_back({p + done, piece, at + done});
                     done += piece;
                 }
@@ -324,7 +333,7 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     kv[0].k.visit(0, total, [&](const uint8_t* p, size_t n, size_t at) {
         size_t done = 0;
         while (done < n) {
-            const size_t piece = std::min(CellStage::kBufBytes, n - done);
+            const size_t piece = std::min(cell_stage_.bytes, n - done);
             chunks.push_back({p + done, piece, at + done});
             done += piece;
         }
@@ -346,6 +355,50 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
             return fail();
     }
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return fail();
+    return {};
+}
+
+model::Result Session::cells_source(std::vector<core::ConversationKvSource>& kv, int64_t positions) {
+    if (positions < 0 || positions > backed_) return {model::Status::Error, "mistral5: positions that were never run"};
+    const core::OnDevice on(m_.device());
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
+    kv.clear();
+    auto& k = kv.emplace_back();
+    k.format = kCellFormat;
+    k.page_size = 1;
+    k.cells = positions;
+    k.head_dim = cs_;
+    const size_t total = cells_bytes(positions);
+    k.parts[0].size = total;
+    k.parts[0].read = [base = cells_, device = m_.device(), total](uint64_t at, uint8_t* dst, uint64_t n) {
+        if (at > total || n > total - at) return false;
+        const core::OnDevice guard(device);
+        return !n || core::device_copy(dst, base + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;
+    };
+    return {};
+}
+
+model::Result Session::restore_cells_read(const std::vector<core::ConversationKv>& shapes, core::ConversationKvRead& kv,
+                                          int64_t positions) {
+    if (positions < 0 || positions > m_.context()) return {model::Status::Error, "mistral5: positions past the context"};
+    const size_t total = cells_bytes(positions);
+    if (shapes.size() != 1 || shapes[0].format != kCellFormat || shapes[0].page_size != 1 ||
+        shapes[0].cells != positions || shapes[0].head_dim != cs_ || kv.layers() != 1 || kv.bytes(0, 0) != total)
+        return {model::Status::Error, "mistral5: a parked conversation has other cells"};
+    for (int p = 1; p < 5; ++p)
+        if (kv.bytes(0, p)) return {model::Status::Error, "mistral5: unexpected cell data"};
+    if (auto r = ensured(std::max<int64_t>(positions, 1)); !r.ok()) return r;
+    const core::OnDevice on(m_.device());
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
+    // Disk readers can deliver disjoint pieces concurrently. Keep the session's staging banks out of their way.
+    auto put = [base = cells_, device = m_.device(), total](size_t layer, int part, uint64_t at, const uint8_t* src,
+                                                           uint64_t n) {
+        if (layer || part || at > total || n > total - at) return false;
+        const core::OnDevice guard(device);
+        return !n || core::device_copy(base + at, src, n, cudaMemcpyHostToDevice) == cudaSuccess;
+    };
+    std::string err;
+    if (!kv.read(put, err)) return {model::Status::Error, err.empty() ? "mistral5: writing the cells back failed" : err};
     return {};
 }
 

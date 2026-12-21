@@ -177,6 +177,10 @@ public:
     size_t cells_bytes(int64_t positions) const override { return (size_t) positions * (size_t) cs_; }
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
+    bool streams_cells() const override { return true; }
+    model::Result cells_source(std::vector<core::ConversationKvSource>& kv, int64_t positions) override;
+    model::Result restore_cells_read(const std::vector<core::ConversationKv>& shapes, core::ConversationKvRead& kv,
+                                     int64_t positions) override;
     bool copies_cells() const override;
     bool can_copy_cells_from(const model::ModelSession& from, int64_t positions) const override;
     model::Result copy_cells_from(model::ModelSession& from, int64_t positions) override;
@@ -336,7 +340,7 @@ private:
     int64_t lookups_ = 0;
     PromptPath* prompt_ = nullptr;
     struct CellStage {
-        static constexpr size_t kBufBytes = 16u << 20;
+        size_t bytes = 0;
         uint8_t* buf[2] = {};
         cudaEvent_t ev[2] = {};
         CellStage() = default;

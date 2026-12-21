@@ -471,8 +471,7 @@ void bench_idx_topk_depth(cudaStream_t st) {
     ck(cudaEventCreate(&ev1), "ev1");
     for (int64_t depth : {150000, 300000, 500000}) {
         for (int rows : {1, 4}) {
-            std::vector<int32_t> pos_h((size_t) rows, (int32_t) (depth - 1));
-            int32_t* d_pos = dev(pos_h);
+            int32_t* d_pos = dev(std::vector<int32_t>(rows, depth - 1));
             std::vector<float> t_us;
             for (int i = 0; i < 33; ++i) {
                 ck(cudaEventRecord(ev0, st), "ev0");
@@ -489,8 +488,7 @@ void bench_idx_topk_depth(cudaStream_t st) {
             cudaFree(d_pos);
         }
     }
-    cudaEventDestroy(ev0);
-    cudaEventDestroy(ev1);
+    cudaEventDestroy(ev0), cudaEventDestroy(ev1);
     for (void* p : {(void*) d_sc, (void*) d_sel, d_scr}) cudaFree(p);
 }
 
@@ -511,7 +509,6 @@ void test_attend_and_q8_parity(cudaStream_t st) {
         for (int i = 0; i < kTop; ++i) sel_h[(size_t) r * kTop + i] = (int32_t) ((i * 2 + r) % n_keys);
     }
     const std::vector<int32_t> qpos_h = {0, 31, 128, 2500, 127, 2047, 3999, 512, 3500, 64, 2048, 4095, 15, 1999, 3000, 2049};
-
     float *d_k = dev(k_in), *d_v = dev(v_in), *d_k2 = dev(k_in2), *d_v2 = dev(v_in2), *d_q = dev(q_in);
     float *d_out = zeros<float>((size_t) 16 * kHeads * kSdsaHeadDim),
           *d_out_rows = zeros<float>((size_t) 16 * kHeads * kSdsaHeadDim),
@@ -525,7 +522,6 @@ void test_attend_and_q8_parity(cudaStream_t st) {
         cache.fmt = fmt;
         cache.kv = zeros<uint8_t>((size_t) n_keys * kv_row_bytes(fmt));
         kv_store(d_k, d_v, kSdsaHeadDim, d_all_pos, (int) n_keys, cache, st);
-
         for (int rows : {1, 4, 16}) {
             ck(cudaMemsetAsync(d_out, 0, (size_t) rows * kHeads * kSdsaHeadDim * sizeof(float), st), "zero out");
             ck(cudaMemsetAsync(d_q8_fused, 0, basalt::kernels::native_q8_1_bytes(kHeads * kSdsaHeadDim, rows), st), "zero q8f");
@@ -534,7 +530,6 @@ void test_attend_and_q8_parity(cudaStream_t st) {
             sdsa_attend_q8_1(d_q, ld_q, d_qpos, d_sel, rows, kHeads, kTop, scale, cache, n_keys, d_scr, d_q8_fused, st);
             basalt::kernels::native_quantize_q8_1(d_out, d_q8_ref, kHeads * kSdsaHeadDim, rows, st);
             ck(cudaStreamSynchronize(st), "attend q8 parity");
-
             const size_t nb = basalt::kernels::native_q8_1_bytes(kHeads * kSdsaHeadDim, rows);
             const auto bf = host(static_cast<const uint8_t*>(d_q8_fused), nb);
             const auto br = host(static_cast<const uint8_t*>(d_q8_ref), nb);
@@ -542,7 +537,6 @@ void test_attend_and_q8_parity(cudaStream_t st) {
             std::snprintf(msg, sizeof(msg), "sdsa_attend_q8_1 bit-exact vs sdsa_attend+quant (fmt=%d, rows=%d)", (int) fmt, rows);
             expect(bf == br, msg);
         }
-
         // Row-independence: row 3 (sparse 2048 keys) alone vs inside 16-row call
         sdsa_attend(d_q + 3 * ld_q, ld_q, d_qpos + 3, d_sel + 3 * kTop, 1, kHeads, kTop, scale, cache, n_keys, d_scr, d_out1, st);
         ck(cudaStreamSynchronize(st), "row independence");
@@ -552,7 +546,6 @@ void test_attend_and_q8_parity(cudaStream_t st) {
         for (size_t i = 0; i < h1.size(); ++i)
             if (h1[i] != h16[(size_t) 3 * kHeads * kSdsaHeadDim + i]) row_indep = false;
         expect(row_indep, "sdsa_attend row-independent (rows=1 bit-exact vs rows=16)");
-
         if (fmt == KvFmt::Int8) {
             // Cross the score buffer boundary with a short tail. Each block must read its own query and choices.
             constexpr int limit = 1024, rows = limit + 1, width = kHeads * kSdsaHeadDim;
@@ -580,7 +573,6 @@ void test_attend_and_q8_parity(cudaStream_t st) {
             }
             cudaFree(ids), cudaFree(pos), cudaFree(query), cudaFree(dst);
         }
-
         // Whole-row prompt kernel sdsa_attend_rows vs chunked sdsa_attend (exact when nk <= 64, BF16 p-scale tolerance
         // across multi-chunk nk > 64) and FP64 reference.
         ck(cudaMemsetAsync(d_out_rows, 0, (size_t) 16 * kHeads * kSdsaHeadDim * sizeof(float), st), "zero out_rows");
@@ -603,7 +595,6 @@ void test_attend_and_q8_parity(cudaStream_t st) {
         char rmsg[128];
         std::snprintf(rmsg, sizeof(rmsg), "sdsa_attend_rows single-chunk exact & multi-chunk close (fmt=%d)", (int) fmt);
         expect(single_chunk_exact && multi_chunk_diff < 5e-3, rmsg);
-
         // Multi-slot row_kv pointer table with distinct pooled-stride caches (cs != 0) on sdsa_attend_q8_1.
         {
             const int64_t cs = (int64_t) kv_row_bytes(fmt) + 192;
@@ -612,7 +603,6 @@ void test_attend_and_q8_parity(cudaStream_t st) {
             c_b.fmt = fmt; c_b.cs = cs; c_b.kv = zeros<uint8_t>((size_t) n_keys * cs);
             kv_store(d_k, d_v, kSdsaHeadDim, d_all_pos, (int) n_keys, c_a, st);
             kv_store(d_k2, d_v2, kSdsaHeadDim, d_all_pos, (int) n_keys, c_b, st);
-
             const uint8_t* h_tab[4] = {c_a.kv, c_b.kv, c_a.kv, c_b.kv};
             const uint8_t** d_tab = nullptr;
             ck(cudaMalloc((void**) &d_tab, sizeof(h_tab)), "malloc tab");
@@ -623,7 +613,6 @@ void test_attend_and_q8_parity(cudaStream_t st) {
             const size_t row_q8_b = basalt::kernels::native_q8_1_bytes(kHeads * kSdsaHeadDim, 1);
             ck(cudaMemsetAsync(d_q8_fused, 0, nb4, st), "zero q8 tab");
             sdsa_attend_q8_1(d_q, ld_q, d_qpos, d_sel, 4, kHeads, kTop, scale, none, n_keys, d_scr, d_q8_fused, st, d_tab);
-
             for (int r = 0; r < 4; ++r) {
                 const SdsaCache& cr = (r & 1) ? c_b : c_a;
                 sdsa_attend(d_q + (size_t) r * ld_q, ld_q, d_qpos + r, d_sel + (size_t) r * kTop, 1, kHeads, kTop, scale, cr,
@@ -636,7 +625,6 @@ void test_attend_and_q8_parity(cudaStream_t st) {
             const auto b_ref = host(static_cast<const uint8_t*>(d_q8_ref), nb4);
             std::snprintf(rmsg, sizeof(rmsg), "sdsa_attend_q8_1 row_kv multi-cache strided bit-exact (fmt=%d)", (int) fmt);
             expect(b_tab == b_ref, rmsg);
-
             // Also test 4-byte-only stride fallback (not 16-byte aligned).
             const int64_t cs4 = (int64_t) kv_row_bytes(fmt) + 4;
             SdsaCache c_u4{};
@@ -647,7 +635,6 @@ void test_attend_and_q8_parity(cudaStream_t st) {
             ck(cudaStreamSynchronize(st), "unaligned cs4 parity");
             std::snprintf(rmsg, sizeof(rmsg), "sdsa_attend 4B-strided fallback bit-exact (fmt=%d)", (int) fmt);
             expect(host(d_out1, (size_t) kHeads * kSdsaHeadDim) == h1, rmsg);
-
             cudaFree(d_tab);
             cudaFree(c_a.kv);
             cudaFree(c_b.kv);
@@ -949,24 +936,38 @@ void test_idx_scores_topk_tiled_parity(cudaStream_t st, bool do_bench) {
             expect(std::memcmp(host(d_sc, tail_keys).data(), tail_ref.data(), tail_keys * sizeof(float)) == 0,
                    "full planar keys: last score tile bit-exact");
     }
-    if (do_bench) {
-        constexpr int kOldPass = 83, kIters = 20;
-        const double old_ms = bench_ms(st, 3, kIters, [&] {
-            for (int r0 = 0; r0 < kBR; r0 += kOldPass) {
-                const int n = std::min(kOldPass, kBR - r0);
-                idx_scores_e4m3(d_q8 + (size_t) r0 * kH * kIdxDim, d_qw + (size_t) r0 * kH, d_pos + r0, n, kH, kTop,
-                                c_pl, kMax, d_sc, kMax, st);
-                idx_topk(d_sc, kMax, d_pos + r0, n, kTop, kMax, d_got + (size_t) r0 * kTop, d_scr, st);
-            }
-        });
-        const double new_ms = bench_ms(st, 3, kIters, [&] { run({}, kScoreCap); });
-        const double planar_ms = bench_ms(st, 3, kIters, [&] { run(gather(kMax), kScoreCap); });
-        const double gather_us = 1000 * bench_ms(st, 3, kIters, [&] { gather(kMax); });
-        std::printf("BENCH idx_gather_keys_e4m3 depth=200000 %.2f us (%.1f GB/s useful bytes)\n",
-                    gather_us, 2.0 * kMax * kIdxRowBytes / (1000 * gather_us));
-        std::printf("BENCH idx_scores+topk old pass=83 rows=512 depth=200000 pooled  %7.3f ms/512rows\n", old_ms);
-        std::printf("BENCH idx_scores_topk_e4m3 rows=512 depth=200000 pooled (stride=6544) %.2f us"
-                    " gather + planar %.2f us (%.2fx)\n", new_ms * 1000, planar_ms * 1000, new_ms / planar_ms);
+    for (int mode = 0; mode < 6; ++mode) {
+        constexpr int r = 9;
+        const int n = mode == 0 ? 500000 : kMax;
+        std::vector<uint8_t> keys((size_t) n * kIdxRowBytes, 0x38), queries(r * kH * kIdxDim, 0x38);
+        for (int i = 0; i < n; ++i) {
+            uint8_t* key = keys.data() + (size_t) i * kIdxRowBytes;
+            if (mode < 2)
+                for (int j = 0; j < kIdxDim; ++j) key[j] = g() % 0x7f;
+            const float scale = mode == 2 ? 1.f + (i >= n - kTop) : mode == 3 ? 1.f :
+                                mode == 4 ? (float) (i + 1) : mode == 5 ? (float) (n - i) : 1.f + (g() % 100);
+            std::memcpy(key + kIdxDim, &scale, sizeof(scale));
+        }
+        auto* q = dev(queries);
+        auto* pos = dev(std::vector<int32_t>(kBR, n - 1));
+        const SdsaCache cache{nullptr, dev(keys), KvFmt::Fp8, 0};
+        auto* scr = zeros<uint8_t>(idx_topk_scratch_bytes(do_bench ? kBR : r, kTop, n));
+        idx_scores_e4m3(q, d_qw, pos, r, kH, kTop, cache, n, d_sc, n, st);
+        idx_topk(d_sc, n, pos, r, kTop, n, d_ref, scr, st);
+        idx_scores_topk_e4m3(q, d_qw, pos, r, kH, kTop, cache, n, d_sc, r * 8192, d_got, scr, st);
+        ck(cudaStreamSynchronize(st), "adversarial tiled top-k");
+        const auto got = host(d_got, r * kTop);
+        expect(got == host(d_ref, r * kTop), "adversarial tiled top-k bit-exact");
+        const char* labels[] = {"random_500k", "random_200k", "last_chunk", "ties", "increasing", "decreasing"};
+        std::printf("TOPKHASH tiled_%-16s %016llx\n", labels[mode],
+                    (unsigned long long) fnv64(reinterpret_cast<const float*>(got.data()), got.size()));
+        if (do_bench && mode < 2) {
+            const double ms = bench_ms(st, 3, 20, [&] {
+                idx_scores_topk_e4m3(d_q8, d_qw, pos, kBR, kH, kTop, cache, n, d_sc, kScoreCap, d_got, scr, st);
+            });
+            std::printf("BENCH idx_scores_topk_e4m3 rows=512 depth=%d %.3f ms\n", n, ms);
+        }
+        cudaFree(q), cudaFree(pos), cudaFree((void*) cache.idx), cudaFree(scr);
     }
     for (void* p : {(void*) c_pk.idx, (void*) c_pl.idx, (void*) d_q8, (void*) d_qw, (void*) d_sc, (void*) d_ref,
                     (void*) d_got, d_scr, (void*) d_pos, (void*) codes}) cudaFree(p);

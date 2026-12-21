@@ -22,6 +22,7 @@
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/mx_vhead.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/batch_rows.hpp"
 #include "basalt/model/flag_defaults.hpp"
@@ -635,6 +636,67 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
                           (double) prompt_reserve_bytes_ / 1048576.0, max_off, max_off == 1 ? "" : "s");
     }
     (void) req;
+    // Repack non-head dense MXFP8 weights to planar layout (same byte count, zero net VRAM) for uint4 decode loads
+    // and zero-copy cuBLASLt prefill; head_ and dhead_ stay block_mxfp8 for mx_screen / mx_vhead.
+    {
+        std::vector<Mx8*> planar_mats;
+        auto add_mx = [&](Mx8& m) {
+            if (m.w && m.rows > 0 && m.K > 0) planar_mats.push_back(&m);
+        };
+        for (BlockWeights& bw : blocks_) {
+            if (bw.b.kind == Kind::Mlp) {
+                add_mx(bw.up);
+                add_mx(bw.down);
+            } else if (bw.b.kind == Kind::Gdp) {
+                add_mx(bw.gdp.in);
+                add_mx(bw.gdp.out);
+            } else {
+                add_mx(bw.sdsa.qkv);
+                add_mx(bw.sdsa.out);
+                add_mx(bw.sdsa.idx_q);
+            }
+            if (bw.b.moe >= 0) {
+                add_mx(bw.moe.sh_up);
+                add_mx(bw.moe.sh_down);
+            }
+        }
+        if (mtp_) {
+            add_mx(mtp_w_.eh);
+            add_mx(mtp_w_.sdsa.qkv);
+            add_mx(mtp_w_.sdsa.out);
+            add_mx(mtp_w_.sdsa.idx_q);
+            add_mx(mtp_w_.moe.sh_up);
+            add_mx(mtp_w_.moe.sh_down);
+        }
+        uint64_t max_bytes = 0;
+        for (const Mx8* m : planar_mats) max_bytes = std::max(max_bytes, mx8_bytes(m->rows, m->K));
+        if (max_bytes > 0) {
+            void* tmp = nullptr;
+            if (cudaMalloc(&tmp, max_bytes) == cudaSuccess) {
+                bool ok = true;
+                for (Mx8* m : planar_mats) {
+                    const size_t b = (size_t) mx8_bytes(m->rows, m->K);
+                    basalt::kernels::native_mxfp8_pack_planar(m->w, tmp, (int) m->K, (int) m->rows, nullptr);
+                    if (cudaMemcpyAsync(const_cast<uint8_t*>(m->w), tmp, b, cudaMemcpyDeviceToDevice, nullptr) !=
+                        cudaSuccess) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok && cudaDeviceSynchronize() == cudaSuccess) {
+                    for (Mx8* m : planar_mats) m->planar = true;
+                } else {
+                    cudaFree(tmp);
+                    return fail("planar MXFP8 repack failed");
+                }
+                cudaFree(tmp);
+            } else {
+                cudaGetLastError();
+                basalt::log::warn("basalt mistral5", "planar MXFP8 repack skipped (no %.1f MiB transient scratch)",
+                                  (double) max_bytes / (double) kMiB);
+            }
+        }
+    }
     if (dmap_) {   // the head's rows are on the card now
         kernels::gather_rows(head_.w, (int64_t) mx8_bytes(1, head_.K), dmap_, dhead_.rows, const_cast<uint8_t*>(dhead_.w), nullptr);
         if (cudaDeviceSynchronize() != cudaSuccess) return fail("the draft head's rows did not copy");

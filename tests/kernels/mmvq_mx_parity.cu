@@ -38,6 +38,9 @@ using basalt::kernels::native_mxfp8_mmvq;
 using basalt::kernels::native_mxfp8_mmvq_grouped;
 using basalt::kernels::native_mxfp8_mmvq_pair;
 using basalt::kernels::native_mxfp8_mmvq_relu2_q8_1;
+using basalt::kernels::native_mxfp8_pack_planar;
+using basalt::kernels::native_mxfp8_planar_mmvq;
+using basalt::kernels::native_mxfp8_planar_mmvq_relu2_q8_1;
 using basalt::kernels::native_quantize_q8_1;
 
 int failures = 0;
@@ -256,6 +259,33 @@ void native_case(const Matrix& m, int max_cols, bool bench, uint64_t frozen = 0)
     }
     std::snprintf(what, sizeof what, "%s [%d x %d]: T-column calls bitwise equal to single-column calls", tn, n_out, n_in);
     check(same, what);
+    if (m.type == 46) {
+        uint8_t* d_wp = nullptr;
+        ck(cudaMalloc(&d_wp, m.bytes.size()), "malloc wp");
+        native_mxfp8_pack_planar(d_w, d_wp, n_in, n_out, s);
+        bool psame = true;
+        for (int T : {1, 2, 3, 4, 6, 8, 9, 16, 17, 20, 24, 25, 31, 33, 40}) {
+            if (T > max_cols) continue;
+            native_mxfp8_planar_mmvq(d_wp, d_q, d_y, n_in, n_out, T, s);
+            const std::vector<float> y = host(d_y, (size_t) n_out * T);
+            for (int c = 0; c < T && psame; ++c) psame = std::memcmp(y.data() + (size_t) c * n_out, single[c].data(), 4 * n_out) == 0;
+        }
+        if (frozen) {
+            for (int cols : {1, 4}) {
+                if (cols > max_cols) continue;
+                ck(cudaMemsetAsync(d_q, 0, qrow * cols, s), "clear planar input");
+                const basalt::kernels::PdlScope scope(true, true);
+                native_quantize_q8_1(d_x, d_q, n_in, cols, s);
+                native_mxfp8_planar_mmvq(d_wp, d_q, d_y, n_in, n_out, cols, s);
+                ck(cudaStreamSynchronize(s), "planar pdl");
+                const auto y = host(d_y, (size_t) n_out * cols);
+                for (int c = 0; c < cols; ++c) psame &= std::memcmp(y.data() + (size_t) c * n_out, single[c].data(), 4 * n_out) == 0;
+            }
+        }
+        cudaFree(d_wp);
+        std::snprintf(what, sizeof what, "MXFP8 planar [%d x %d]: T<=%d bitwise equal to block_mxfp8", n_out, n_in, max_cols);
+        check(psame, what);
+    }
     if (m.type == 30) {
         // 8-byte-aligned (non-16-byte-aligned) pointer fallback must match 16-byte-aligned path bit for bit
         uint8_t* d_w8 = nullptr;
@@ -270,8 +300,7 @@ void native_case(const Matrix& m, int max_cols, bool bench, uint64_t frozen = 0)
                 align_same = std::memcmp(y.data() + (size_t) c * n_out, single[c].data(), 4 * n_out) == 0;
         }
         cudaFree(d_w8);
-        std::snprintf(what, sizeof what, "BF16 [%d x %d]: 8-byte-aligned weights bitwise equal to 16-byte-aligned", n_out,
-                      n_in);
+        std::snprintf(what, sizeof what, "BF16 [%d x %d]: 8-byte-aligned weights bitwise equal to 16-byte-aligned", n_out, n_in);
         check(align_same, what);
     }
     if (bench) {
@@ -282,11 +311,7 @@ void native_case(const Matrix& m, int max_cols, bool bench, uint64_t frozen = 0)
                         us, (double) m.bytes.size() / (us * 1e3));
         }
     }
-    cudaFree(d_w);
-    cudaFree(d_x);
-    cudaFree(d_q);
-    cudaFree(d_y);
-    cudaFree(d_y1);
+    cudaFree(d_w); cudaFree(d_x); cudaFree(d_q); cudaFree(d_y); cudaFree(d_y1);
     cudaStreamDestroy(s);
 }
 
@@ -342,14 +367,8 @@ void pair_case(int n_out, int n_in, int max_cols, bool bench) {
                         us_sep / us_pair);
         }
     }
-    cudaFree(d_w0);
-    cudaFree(d_w1);
-    cudaFree(d_x);
-    cudaFree(d_q);
-    cudaFree(d_y0);
-    cudaFree(d_y1);
-    cudaFree(d_r0);
-    cudaFree(d_r1);
+    cudaFree(d_w0); cudaFree(d_w1); cudaFree(d_x); cudaFree(d_q);
+    cudaFree(d_y0); cudaFree(d_y1); cudaFree(d_r0); cudaFree(d_r1);
     cudaStreamDestroy(s);
 }
 
@@ -454,11 +473,7 @@ void grouped_case(int n_groups, int n_out, int n_in, int max_cols, bool bench) {
                         us_s, (double) m.bytes.size() / (us_s * 1e3), us_s / us_g);
         }
     }
-    cudaFree(d_w);
-    cudaFree(d_x);
-    cudaFree(d_q);
-    cudaFree(d_y);
-    cudaFree(d_y1);
+    cudaFree(d_w); cudaFree(d_x); cudaFree(d_q); cudaFree(d_y); cudaFree(d_y1);
     cudaStreamDestroy(s);
 }
 
@@ -501,19 +516,9 @@ void mmq_case(int rows, int cols, int T, bool bench) {
     check(mapped, "mmq quantize: row r of the planes is row ids[r] of x");
     mmq::Context ctx;
     mmq::Product p;
-    p.w = d_w;
-    p.type = 46;
-    p.w_rows = rows;
-    p.w_cols = cols;
-    p.expert_bytes = m.bytes.size();
-    p.n = 1;
-    p.xq = d_q;
-    p.bounds = d_bounds;
-    p.ids = d_ident;
-    p.total_rows = T;
-    p.max_rows = T;
-    p.dst = d_y;
-    p.ld_dst = rows;
+    p.w = d_w; p.type = 46; p.w_rows = rows; p.w_cols = cols; p.expert_bytes = m.bytes.size();
+    p.n = 1; p.xq = d_q; p.bounds = d_bounds; p.ids = d_ident; p.total_rows = T; p.max_rows = T;
+    p.dst = d_y; p.ld_dst = rows;
     ctx.run(p, s);
     ck(cudaStreamSynchronize(s), "run");
     const std::vector<float> y = host(d_y, (size_t) T * rows);
@@ -555,103 +560,108 @@ void mmq_case(int rows, int cols, int T, bool bench) {
         }
     std::snprintf(what, sizeof what, "mmq MXFP8 clamped SwiGLU planes within E4M3 rounding of h (worst %.2f of it)", hw);
     check(hw <= 1.0001, what);
+    // Planar prefill::mxfp8::run parity vs block_mxfp8 (custom kernel, plus cuBLASLt when rows >= 512 && T >= 512).
+    if (rows % 128 == 0 && cols % 128 == 0) {
+        namespace pmx = basalt::prefill::mxfp8;
+        uint8_t* d_wp = nullptr;
+        float *d_yp = nullptr, *d_yb = nullptr;
+        int32_t* d_blk = nullptr;
+        ck(cudaMalloc(&d_wp, m.bytes.size()), "malloc wp");
+        ck(cudaMalloc(&d_yp, sizeof(float) * (size_t) T * rows), "malloc yp");
+        ck(cudaMalloc(&d_yb, sizeof(float) * (size_t) T * rows), "malloc yb");
+        ck(cudaMalloc(&d_blk, 8), "malloc blk");
+        native_mxfp8_pack_planar(d_w, d_wp, cols, rows, s);
+        mmq::quantize(d_x, nullptr, d_q, 46, cols, cols, T, s);
+        pmx::plan_blocks(d_bounds, 1, d_blk, s);
+        pmx::Product pb{};
+        pb.base = d_w; pb.w_rows = rows; pb.w_cols = cols; pb.n = 1; pb.act = d_q; pb.act_rows = T;
+        pb.bounds = d_bounds; pb.blk_off = d_blk; pb.blocks = pmx::max_blocks(T, 1); pb.dst = d_yb; pb.ld_dst = rows;
+        pmx::Product pp = pb;
+        pp.base = d_wp; pp.dst = d_yp; pp.w_planar = true;
+        pmx::run(pb, s); pmx::run(pp, s);
+        ck(cudaStreamSynchronize(s), "planar prefill custom");
+        std::snprintf(what, sizeof what, "prefill::mxfp8 planar [%d x %d] x %d custom kernel bitwise vs block", rows, cols, T);
+        check(host(d_yb, (size_t) T * rows) == host(d_yp, (size_t) T * rows), what);
+        if (rows >= 512 && T >= 512) {
+            const size_t sb_b = pmx::dense_lt_scratch_bytes(rows, cols, T, false);
+            const size_t sb_p = pmx::dense_lt_scratch_bytes(rows, cols, T, true);
+            void *scr_b = nullptr, *scr_p = nullptr;
+            ck(cudaMalloc(&scr_b, sb_b), "malloc lt_b"); ck(cudaMalloc(&scr_p, sb_p), "malloc lt_p");
+            pb.lt_scratch = scr_b; pb.lt_scratch_bytes = sb_b;
+            pp.lt_scratch = scr_p; pp.lt_scratch_bytes = sb_p;
+            const bool ran_b = pmx::try_run_dense_lt(pb, s), ran_p = pmx::try_run_dense_lt(pp, s);
+            ck(cudaStreamSynchronize(s), "planar prefill lt");
+            const bool ok_lt = (ran_b == ran_p) && (!ran_b || host(d_yb, (size_t) T * rows) == host(d_yp, (size_t) T * rows));
+            pmx::invalidate_dense_lt_cache(scr_b); pmx::invalidate_dense_lt_cache(scr_p);
+            cudaFree(scr_b); cudaFree(scr_p);
+            std::snprintf(what, sizeof what, "prefill::mxfp8 planar [%d x %d] x %d cuBLASLt zero-copy bitwise vs block", rows, cols, T);
+            check(ok_lt, what);
+        }
+        cudaFree(d_wp); cudaFree(d_yp); cudaFree(d_yb); cudaFree(d_blk);
+    }
     if (bench) {
         mmq::quantize(d_x, nullptr, d_q, 46, cols, cols, T, s);
         const double sec = 1e-6 * cold_us([&] { ctx.run(p, s); }, s, 9);
         std::printf("  bench mmq MXFP8 [%6d x %5d] x %5d rows  %8.1f us  %6.1f TFLOPS\n", rows, cols, T, sec * 1e6,
                     2.0 * T * rows * cols / sec / 1e12);
     }
-    cudaFree(d_gu);
-    cudaFree(d_w);
-    cudaFree(d_x);
-    cudaFree(d_ident);
-    cudaFree(d_rev);
-    cudaFree(d_bounds);
-    cudaFree(d_q);
-    cudaFree(d_q2);
-    cudaFree(d_y);
+    cudaFree(d_gu); cudaFree(d_w); cudaFree(d_x); cudaFree(d_ident); cudaFree(d_rev);
+    cudaFree(d_bounds); cudaFree(d_q); cudaFree(d_q2); cudaFree(d_y);
     cudaStreamDestroy(s);
 }
 
 void capture_case() {
     const int n_out = 512, n_in = 5120, T = 6;
-    const Matrix m0 = make_matrix(46, n_out, n_in, 41);
-    const Matrix m1 = make_matrix(46, n_out, n_in, 42);
+    const Matrix m0 = make_matrix(46, n_out, n_in, 41), m1 = make_matrix(46, n_out, n_in, 42);
     std::mt19937 rng(43);
     std::normal_distribution<float> nd(0.0f, 1.0f);
     std::vector<float> x((size_t) T * n_in);
     for (float& f : x) f = nd(rng);
     uint8_t *d_w0 = dev(m0.bytes), *d_w1 = dev(m1.bytes);
     float* d_x = dev(x);
-    const size_t qrow = basalt::kernels::native_q8_1_bytes(n_in, 1);
+    const size_t qrow = basalt::kernels::native_q8_1_bytes(n_in, 1), n = (size_t) n_out * T, ybytes = sizeof(float) * n;
     void* d_q = nullptr;
-    ck(cudaMalloc(&d_q, qrow * T), "malloc q");
-    const size_t n = (size_t) n_out * T;
-    const size_t ybytes = sizeof(float) * n;
     float *d_r0 = nullptr, *d_r1 = nullptr, *d_y0 = nullptr, *d_p0 = nullptr, *d_p1 = nullptr;
-    ck(cudaMalloc(&d_r0, ybytes), "malloc r0");
-    ck(cudaMalloc(&d_r1, ybytes), "malloc r1");
-    ck(cudaMalloc(&d_y0, ybytes), "malloc y0");
-    ck(cudaMalloc(&d_p0, ybytes), "malloc p0");
-    ck(cudaMalloc(&d_p1, ybytes), "malloc p1");
+    ck(cudaMalloc(&d_q, qrow * T), "malloc q");
+    ck(cudaMalloc(&d_r0, ybytes), "malloc r0"); ck(cudaMalloc(&d_r1, ybytes), "malloc r1");
+    ck(cudaMalloc(&d_y0, ybytes), "malloc y0"); ck(cudaMalloc(&d_p0, ybytes), "malloc p0"); ck(cudaMalloc(&d_p1, ybytes), "malloc p1");
     cudaStream_t st = nullptr, br = nullptr;
     cudaEvent_t ev0 = nullptr, ev1 = nullptr;
     ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "stream st");
     ck(cudaStreamCreateWithFlags(&br, cudaStreamNonBlocking), "stream br");
     ck(cudaEventCreateWithFlags(&ev0, cudaEventDisableTiming), "event ev0");
     ck(cudaEventCreateWithFlags(&ev1, cudaEventDisableTiming), "event ev1");
-
     native_quantize_q8_1(d_x, d_q, n_in, T, st);
     ck(cudaStreamSynchronize(st), "quantize");
 
-    const struct {
-        cudaStreamCaptureMode mode;
-        const char* name;
-    } modes[] = {
-        {cudaStreamCaptureModeGlobal, "Global"},
-        {cudaStreamCaptureModeThreadLocal, "ThreadLocal"},
-        {cudaStreamCaptureModeRelaxed, "Relaxed"},
+    const struct { cudaStreamCaptureMode mode; const char* name; } modes[] = {
+        {cudaStreamCaptureModeGlobal, "Global"}, {cudaStreamCaptureModeThreadLocal, "ThreadLocal"}, {cudaStreamCaptureModeRelaxed, "Relaxed"},
     };
-    std::vector<std::vector<float>> cap_y0, cap_p0, cap_p1;
-    std::vector<std::string> cap_notes;
-    cap_y0.resize(3);
-    cap_p0.resize(3);
-    cap_p1.resize(3);
-    cap_notes.resize(3);
+    std::vector<std::vector<float>> cap_y0(3), cap_p0(3), cap_p1(3);
+    std::vector<std::string> cap_notes(3);
     for (size_t mi = 0; mi < 3; ++mi) {
-        const auto& mc = modes[mi];
         ck(cudaMemsetAsync(d_y0, 0, ybytes, st), "zero y0");
         ck(cudaMemsetAsync(d_p0, 0, ybytes, st), "zero p0");
         ck(cudaMemsetAsync(d_p1, 0, ybytes, st), "zero p1");
         ck(cudaStreamSynchronize(st), "zero sync");
-
         std::string note;
-        cudaGraph_t g = nullptr;
-        cudaGraphExec_t ge = nullptr;
-        if (cudaStreamBeginCapture(st, mc.mode) == cudaSuccess) {
+        cudaGraph_t g = nullptr; cudaGraphExec_t ge = nullptr;
+        if (cudaStreamBeginCapture(st, modes[mi].mode) == cudaSuccess) {
             try {
                 native_mmvq(46, d_w0, d_q, d_y0, n_in, n_out, T, st);
-                if (cudaEventRecord(ev0, st) != cudaSuccess || cudaStreamWaitEvent(br, ev0, 0) != cudaSuccess) {
+                if (cudaEventRecord(ev0, st) != cudaSuccess || cudaStreamWaitEvent(br, ev0, 0) != cudaSuccess)
                     throw std::runtime_error("fork event failed");
-                }
                 native_mxfp8_mmvq_pair(d_w0, d_w1, d_q, d_p0, d_p1, n_in, n_out, T, br);
-                if (cudaEventRecord(ev1, br) != cudaSuccess || cudaStreamWaitEvent(st, ev1, 0) != cudaSuccess) {
+                if (cudaEventRecord(ev1, br) != cudaSuccess || cudaStreamWaitEvent(st, ev1, 0) != cudaSuccess)
                     throw std::runtime_error("join event failed");
-                }
-                const cudaError_t ce = cudaStreamEndCapture(st, &g);
-                if (ce != cudaSuccess) {
+                if (const cudaError_t ce = cudaStreamEndCapture(st, &g); ce != cudaSuccess) {
                     note = std::string("end capture: ") + cudaGetErrorString(ce);
+                } else if (const cudaError_t ci = cudaGraphInstantiateWithFlags(&ge, g, 0); ci != cudaSuccess) {
+                    note = std::string("instantiate: ") + cudaGetErrorString(ci);
+                } else if (cudaGraphLaunch(ge, st) != cudaSuccess || cudaStreamSynchronize(st) != cudaSuccess) {
+                    note = std::string("replay: ") + cudaGetErrorString(cudaGetLastError());
                 } else {
-                    const cudaError_t ci = cudaGraphInstantiateWithFlags(&ge, g, 0);
-                    if (ci != cudaSuccess) {
-                        note = std::string("instantiate: ") + cudaGetErrorString(ci);
-                    } else if (cudaGraphLaunch(ge, st) != cudaSuccess || cudaStreamSynchronize(st) != cudaSuccess) {
-                        note = std::string("replay: ") + cudaGetErrorString(cudaGetLastError());
-                    } else {
-                        cap_y0[mi] = host(d_y0, n);
-                        cap_p0[mi] = host(d_p0, n);
-                        cap_p1[mi] = host(d_p1, n);
-                    }
+                    cap_y0[mi] = host(d_y0, n); cap_p0[mi] = host(d_p0, n); cap_p1[mi] = host(d_p1, n);
                 }
             } catch (const std::exception& ex) {
                 note = ex.what();
@@ -675,37 +685,21 @@ void capture_case() {
     const std::vector<float> r0 = host(d_r0, n), r1 = host(d_r1, n);
 
     for (size_t mi = 0; mi < 3; ++mi) {
-        const auto& mc = modes[mi];
         std::string note = cap_notes[mi];
-        bool ok = false;
-        if (note.empty()) {
-            ok = std::memcmp(cap_y0[mi].data(), r0.data(), ybytes) == 0 &&
-                 std::memcmp(cap_p0[mi].data(), r0.data(), ybytes) == 0 &&
-                 std::memcmp(cap_p1[mi].data(), r1.data(), ybytes) == 0;
-            if (!ok) note = "output mismatch";
-        }
+        bool ok = note.empty() && std::memcmp(cap_y0[mi].data(), r0.data(), ybytes) == 0 &&
+                  std::memcmp(cap_p0[mi].data(), r0.data(), ybytes) == 0 &&
+                  std::memcmp(cap_p1[mi].data(), r1.data(), ybytes) == 0;
+        if (note.empty() && !ok) note = "output mismatch";
         char what[160];
-        if (note.empty()) {
-            std::snprintf(what, sizeof what, "MXFP8 graph capture (%s, direct + forked pair): bitwise equal", mc.name);
-        } else {
-            std::snprintf(what, sizeof what, "MXFP8 graph capture (%s): %s", mc.name, note.c_str());
-        }
+        if (note.empty()) std::snprintf(what, sizeof what, "MXFP8 graph capture (%s, direct + forked pair): bitwise equal", modes[mi].name);
+        else std::snprintf(what, sizeof what, "MXFP8 graph capture (%s): %s", modes[mi].name, note.c_str());
         check(ok, what);
     }
 
-    cudaEventDestroy(ev0);
-    cudaEventDestroy(ev1);
-    cudaStreamDestroy(st);
-    cudaStreamDestroy(br);
-    cudaFree(d_w0);
-    cudaFree(d_w1);
-    cudaFree(d_x);
-    cudaFree(d_q);
-    cudaFree(d_r0);
-    cudaFree(d_r1);
-    cudaFree(d_y0);
-    cudaFree(d_p0);
-    cudaFree(d_p1);
+    cudaEventDestroy(ev0); cudaEventDestroy(ev1);
+    cudaStreamDestroy(st); cudaStreamDestroy(br);
+    cudaFree(d_w0); cudaFree(d_w1); cudaFree(d_x); cudaFree(d_q);
+    cudaFree(d_r0); cudaFree(d_r1); cudaFree(d_y0); cudaFree(d_p0); cudaFree(d_p1);
 }
 
 void edge_scale_case() {
@@ -775,10 +769,12 @@ void edge_scale_case() {
     char what[160];
     std::snprintf(what, sizeof what, "MXFP8 UE8M0 edge scales (0x00/0xFF) + full int8 range (rel %.2e)", worst);
     check(same && worst < std::ldexp(1.0, -20), what);
-    cudaFree(d_w);
-    cudaFree(d_q);
-    cudaFree(d_y);
-    cudaFree(d_y1);
+    uint8_t* d_wp = nullptr;
+    ck(cudaMalloc(&d_wp, m.bytes.size()), "malloc edge wp");
+    native_mxfp8_pack_planar(d_w, d_wp, n_in, n_out, s);
+    native_mxfp8_planar_mmvq(d_wp, d_q, d_y, n_in, n_out, T, s);
+    check(host(d_y, (size_t) n_out * T) == y, "MXFP8 planar UE8M0 edge scales (0x00/0xFF) bitwise vs block");
+    cudaFree(d_wp); cudaFree(d_w); cudaFree(d_q); cudaFree(d_y); cudaFree(d_y1);
     cudaStreamDestroy(s);
 }
 
@@ -808,21 +804,21 @@ void relu2_q8_1_case(int n_out, int n_in, uint32_t seed) {
     std::normal_distribution<float> nd(0.0f, 1.0f);
     std::vector<float> x((size_t) kMax * n_in);
     for (float& f : x) f = nd(rng);
-    uint8_t *d_w = dev(m.bytes), *d_wd = dev(md.bytes);
+    uint8_t *d_w = dev(m.bytes), *d_wd = dev(md.bytes), *d_wp = nullptr, *d_wdp = nullptr;
+    ck(cudaMalloc(&d_wp, m.bytes.size()), "malloc wp"); ck(cudaMalloc(&d_wdp, md.bytes.size()), "malloc wdp");
     float* d_x = dev(x);
     const size_t xq_row = basalt::kernels::native_q8_1_bytes(n_in, 1);
     const size_t yq_row = basalt::kernels::native_q8_1_bytes(n_out, 1);
     void *d_xq = nullptr, *d_yq = nullptr, *d_yq_ref = nullptr;
     float *d_y = nullptr, *d_y1 = nullptr, *d_z = nullptr, *d_z_ref = nullptr;
-    ck(cudaMalloc(&d_xq, xq_row * kMax), "malloc xq");
-    ck(cudaMalloc(&d_yq, yq_row * kMax), "malloc yq");
+    ck(cudaMalloc(&d_xq, xq_row * kMax), "malloc xq"); ck(cudaMalloc(&d_yq, yq_row * kMax), "malloc yq");
     ck(cudaMalloc(&d_yq_ref, yq_row * kMax), "malloc yq_ref");
-    ck(cudaMalloc(&d_y, sizeof(float) * (size_t) n_out * kMax), "malloc y");
-    ck(cudaMalloc(&d_y1, sizeof(float) * (size_t) n_out), "malloc y1");
-    ck(cudaMalloc(&d_z, sizeof(float) * (size_t) n_in * kMax), "malloc z");
-    ck(cudaMalloc(&d_z_ref, sizeof(float) * (size_t) n_in * kMax), "malloc z_ref");
+    ck(cudaMalloc(&d_y, sizeof(float) * (size_t) n_out * kMax), "malloc y"); ck(cudaMalloc(&d_y1, sizeof(float) * (size_t) n_out), "malloc y1");
+    ck(cudaMalloc(&d_z, sizeof(float) * (size_t) n_in * kMax), "malloc z"); ck(cudaMalloc(&d_z_ref, sizeof(float) * (size_t) n_in * kMax), "malloc z_ref");
     cudaStream_t s;
     ck(cudaStreamCreate(&s), "stream");
+    native_mxfp8_pack_planar(d_w, d_wp, n_in, n_out, s);
+    native_mxfp8_pack_planar(d_wd, d_wdp, n_out, n_in, s);
     native_quantize_q8_1(d_x, d_xq, n_in, kMax, s);
     ck(cudaStreamSynchronize(s), "quantize");
     std::vector<std::vector<float>> single(kMax);
@@ -830,7 +826,7 @@ void relu2_q8_1_case(int n_out, int n_in, uint32_t seed) {
         native_mxfp8_mmvq(d_w, (const uint8_t*) d_xq + c * xq_row, d_y1, n_in, n_out, 1, s);
         single[c] = host(d_y1, n_out);
     }
-    bool ct3_same = true, relu2_same = true, pdl_direct_same = true, pdl_graph_same = true;
+    bool ct3_same = true, relu2_same = true, pdl_direct_same = true, pdl_graph_same = true, planar_same = true;
     for (int M : {1, 4, 8, 16, 17, 20, 24, 25}) {
         native_mxfp8_mmvq(d_w, d_xq, d_y, n_in, n_out, M, s);
         if (M >= 17) {
@@ -842,9 +838,11 @@ void relu2_q8_1_case(int n_out, int n_in, uint32_t seed) {
         relu2_q8_1_ref_kernel<<<(unsigned) ((total + 255) / 256), 256, 0, s>>>(d_y, (uint8_t*) d_yq_ref, total, cap);
         ck(cudaMemsetAsync(d_yq, 0xA5, yq_row * M, s), "poison yq");
         native_mxfp8_mmvq_relu2_q8_1(d_w, d_xq, d_yq, n_in, n_out, M, cap, s);
-        const auto got = host((const uint8_t*) d_yq, yq_row * M);
         const auto ref = host((const uint8_t*) d_yq_ref, yq_row * M);
-        relu2_same &= (got == ref);
+        relu2_same &= (host((const uint8_t*) d_yq, yq_row * M) == ref);
+        ck(cudaMemsetAsync(d_yq, 0xA5, yq_row * M, s), "poison planar yq");
+        native_mxfp8_planar_mmvq_relu2_q8_1(d_wp, d_xq, d_yq, n_in, n_out, M, cap, s);
+        planar_same &= (host((const uint8_t*) d_yq, yq_row * M) == ref);
         if (M == 1 || M == 4 || M == 16 || M == 24) {
             const size_t zn = (size_t) n_in * M, zb = sizeof(float) * zn;
             native_mxfp8_mmvq(d_wd, d_yq_ref, d_z_ref, n_out, n_in, M, s);
@@ -854,32 +852,33 @@ void relu2_q8_1_case(int n_out, int n_in, uint32_t seed) {
                 ck(cudaMemsetAsync(d_yq, 0xA5, yq_row * M, s), "poison yq");
                 ck(cudaMemsetAsync(d_z, 0xA5, zb, s), "poison z");
             };
-            auto chain = [&] {
-                const basalt::kernels::PdlScope scope(true, true);
-                native_quantize_q8_1(d_x, d_xq, n_in, M, s);
-                native_mxfp8_mmvq_relu2_q8_1(d_w, d_xq, d_yq, n_in, n_out, M, cap, s);
-                native_mxfp8_mmvq(d_wd, d_yq, d_z, n_out, n_in, M, s);
+            auto run_chain = [&](bool planar, bool& dir_ok, bool& gr_ok) {
+                auto chain = [&] {
+                    const basalt::kernels::PdlScope scope(true, true);
+                    native_quantize_q8_1(d_x, d_xq, n_in, M, s);
+                    if (planar) {
+                        native_mxfp8_planar_mmvq_relu2_q8_1(d_wp, d_xq, d_yq, n_in, n_out, M, cap, s);
+                        native_mxfp8_planar_mmvq(d_wdp, d_yq, d_z, n_out, n_in, M, s);
+                    } else {
+                        native_mxfp8_mmvq_relu2_q8_1(d_w, d_xq, d_yq, n_in, n_out, M, cap, s);
+                        native_mxfp8_mmvq(d_wd, d_yq, d_z, n_out, n_in, M, s);
+                    }
+                };
+                poison(); chain(); ck(cudaStreamSynchronize(s), "pdl direct");
+                dir_ok &= (host((const uint8_t*) d_yq, yq_row * M) == ref) && (std::memcmp(host(d_z, zn).data(), zref.data(), zb) == 0);
+                cudaGraph_t g = nullptr; cudaGraphExec_t ge = nullptr;
+                ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "pdl begin");
+                chain();
+                ck(cudaStreamEndCapture(s, &g), "pdl end");
+                ck(cudaGraphInstantiateWithFlags(&ge, g, 0), "pdl inst");
+                for (int rep = 0; rep < 2; ++rep) {
+                    poison(); ck(cudaGraphLaunch(ge, s), "pdl launch"); ck(cudaStreamSynchronize(s), "pdl sync");
+                    gr_ok &= (host((const uint8_t*) d_yq, yq_row * M) == ref) && (std::memcmp(host(d_z, zn).data(), zref.data(), zb) == 0);
+                }
+                cudaGraphExecDestroy(ge); cudaGraphDestroy(g);
             };
-            poison();
-            chain();
-            ck(cudaStreamSynchronize(s), "pdl chain direct");
-            pdl_direct_same &= (host((const uint8_t*) d_yq, yq_row * M) == ref) &&
-                               (std::memcmp(host(d_z, zn).data(), zref.data(), zb) == 0);
-            cudaGraph_t g = nullptr;
-            cudaGraphExec_t ge = nullptr;
-            ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "pdl chain begin capture");
-            chain();
-            ck(cudaStreamEndCapture(s, &g), "pdl chain end capture");
-            ck(cudaGraphInstantiateWithFlags(&ge, g, 0), "pdl chain instantiate");
-            for (int rep = 0; rep < 2; ++rep) {
-                poison();
-                ck(cudaGraphLaunch(ge, s), "pdl chain graph launch");
-                ck(cudaStreamSynchronize(s), "pdl chain graph sync");
-                pdl_graph_same &= (host((const uint8_t*) d_yq, yq_row * M) == ref) &&
-                                  (std::memcmp(host(d_z, zn).data(), zref.data(), zb) == 0);
-            }
-            cudaGraphExecDestroy(ge);
-            cudaGraphDestroy(g);
+            run_chain(false, pdl_direct_same, pdl_graph_same);
+            run_chain(true, planar_same, planar_same);
         }
     }
     char what[160];
@@ -887,14 +886,12 @@ void relu2_q8_1_case(int n_out, int n_in, uint32_t seed) {
     check(ct3_same, what);
     std::snprintf(what, sizeof what, "MXFP8 relu2_q8_1 [%d x %d] (M=1..25) bitwise vs mmvq+relu2_q8_1", n_out, n_in);
     check(relu2_same, what);
-    std::snprintf(what, sizeof what, "MXFP8 PDL chain [%d x %d]->[%d x %d] (M=1,4,16,24) direct", n_out, n_in, n_in,
-                  n_out);
-    check(pdl_direct_same, what);
-    std::snprintf(what, sizeof what, "MXFP8 PDL chain [%d x %d]->[%d x %d] (M=1,4,16,24) graph replay", n_out, n_in,
-                  n_in, n_out);
-    check(pdl_graph_same, what);
-    cudaFree(d_w); cudaFree(d_wd); cudaFree(d_x); cudaFree(d_xq); cudaFree(d_yq); cudaFree(d_yq_ref);
-    cudaFree(d_y); cudaFree(d_y1); cudaFree(d_z); cudaFree(d_z_ref);
+    std::snprintf(what, sizeof what, "MXFP8 planar relu2_q8_1 + PDL chain [%d x %d]->[%d x %d] bitwise", n_out, n_in, n_in, n_out);
+    check(planar_same, what);
+    std::snprintf(what, sizeof what, "MXFP8 PDL chain [%d x %d]->[%d x %d] (M=1,4,16,24) direct/graph", n_out, n_in, n_in, n_out);
+    check(pdl_direct_same && pdl_graph_same, what);
+    cudaFree(d_w); cudaFree(d_wd); cudaFree(d_wp); cudaFree(d_wdp); cudaFree(d_x);
+    cudaFree(d_xq); cudaFree(d_yq); cudaFree(d_yq_ref); cudaFree(d_y); cudaFree(d_y1); cudaFree(d_z); cudaFree(d_z_ref);
     cudaStreamDestroy(s);
 }
 
@@ -905,7 +902,8 @@ void bench_mxfp8_decode(int n_out, int n_in, bool fused_relu2) {
     std::normal_distribution<float> nd(0.0f, 1.0f);
     std::vector<float> x((size_t) kMax * n_in);
     for (float& f : x) f = nd(rng);
-    uint8_t* d_w = dev(m.bytes);
+    uint8_t *d_w = dev(m.bytes), *d_wp = nullptr;
+    ck(cudaMalloc(&d_wp, m.bytes.size()), "malloc bwp");
     float* d_x = dev(x);
     void *d_xq = nullptr, *d_yq = nullptr;
     float* d_y = nullptr;
@@ -914,17 +912,23 @@ void bench_mxfp8_decode(int n_out, int n_in, bool fused_relu2) {
     ck(cudaMalloc(&d_y, sizeof(float) * (size_t) n_out * kMax), "malloc by");
     cudaStream_t s;
     ck(cudaStreamCreate(&s), "bstream");
+    native_mxfp8_pack_planar(d_w, d_wp, n_in, n_out, s);
     native_quantize_q8_1(d_x, d_xq, n_in, kMax, s);
     ck(cudaStreamSynchronize(s), "bquant");
-    for (int T : {1, 4, 5, 8, 12, 16, 20, 24}) {
-        const double us = cold_us([&] {
+    for (int T : {1, 4, 8, 16, 24}) {
+        const double us_b = cold_us([&] {
             if (fused_relu2) native_mxfp8_mmvq_relu2_q8_1(d_w, d_xq, d_yq, n_in, n_out, T, 16.0f, s);
             else native_mxfp8_mmvq(d_w, d_xq, d_y, n_in, n_out, T, s);
         }, s);
-        std::printf("  bench %-5s [%6d x %5d] T=%2d  %8.1f us  %7.1f GB/s of weights (L2 cold)\n",
-                    fused_relu2 ? "RELU2" : "MXFP8", n_out, n_in, T, us, (double) m.bytes.size() / (us * 1e3));
+        const double us_p = cold_us([&] {
+            if (fused_relu2) native_mxfp8_planar_mmvq_relu2_q8_1(d_wp, d_xq, d_yq, n_in, n_out, T, 16.0f, s);
+            else native_mxfp8_planar_mmvq(d_wp, d_xq, d_y, n_in, n_out, T, s);
+        }, s);
+        const double b = (double) m.bytes.size();
+        std::printf("  bench %-5s [%6d x %5d] T=%2d  blk %6.1f us (%6.1f GB/s)  plnr %6.1f us (%6.1f GB/s, %.2fx)\n",
+                    fused_relu2 ? "RELU2" : "MXFP8", n_out, n_in, T, us_b, b / (us_b * 1e3), us_p, b / (us_p * 1e3), us_b / us_p);
     }
-    cudaFree(d_w); cudaFree(d_x); cudaFree(d_xq); cudaFree(d_yq); cudaFree(d_y);
+    cudaFree(d_w); cudaFree(d_wp); cudaFree(d_x); cudaFree(d_xq); cudaFree(d_yq); cudaFree(d_y);
     cudaStreamDestroy(s);
 }
 
@@ -948,6 +952,7 @@ int main(int argc, char** argv) {
     native_case(make_matrix(46, 3072, 1536, 15), 9, false, 0x88ee3991b5bb9a72ULL);
     native_case(make_matrix(46, 3072, 4096, 17), 9, false, 0x28cd5b5d19cbc9c3ULL);
     native_case(make_matrix(46, 3072, 12288, 20), 9, false, 0x4e87363ef64baf9dULL);
+    native_case(make_matrix(46, 512, 3072, 28), 25, false);      // Mistral 5 sdsa_idx_q
     native_case(make_matrix(46, 1280, 5120, 1), 40, bench);
     native_case(make_matrix(46, 512, 5120, 2), 17, bench);
     native_case(make_matrix(46, 5120, 2304, 11), 17, bench);     // 16-warp single-wave path with non-multiple-of-16 nb tail
@@ -974,9 +979,10 @@ int main(int argc, char** argv) {
         bench_mxfp8_decode(4096, 3072, true);
         bench_mxfp8_decode(3072, 4096, false);
         bench_mxfp8_decode(3072, 1536, false);
+        bench_mxfp8_decode(512, 3072, false);
     }
     std::printf("prefill::mmq MXFP8 (FP8 block-scaled tensor cores, MXFP8 activations)\n");
-    mmq_case(1280, 5120, 300, false);
+    mmq_case(1280, 5120, 512, false);
     mmq_case(512, 2304, 77, false);
     if (bench) {
         mmq_case(1280, 5120, 4096, true);

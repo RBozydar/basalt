@@ -230,9 +230,10 @@ __device__ __forceinline__ void emit_4x_ordered(uint32_t* scratch, const uint32_
 }
 
 // Single-read register-cached 11+11+10 bit top-k for n <= 8192 (8 floats/thread).
-template <class Out>
+template <bool Cull = false, class Out>
 __device__ void top_select_f32_reg8k_stage(TopRadixShared& sm, const float* __restrict__ s, int n, uint32_t take,
-                                           Out out) {
+                                           Out out, uint32_t first = 0, unsigned long long* bound = nullptr,
+                                           int* count = nullptr, bool filter = false) {
     if (take == 0u) return;
     const int tid = (int) threadIdx.x;
     const int lane = tid & 31;
@@ -270,6 +271,34 @@ __device__ void top_select_f32_reg8k_stage(TopRadixShared& sm, const float* __re
         }
     }
 
+    if constexpr (Cull) {
+        if (filter || n <= take) {
+            __shared__ unsigned long long cutoff;
+            if (tid == 0) cutoff = filter ? atomicAdd(bound, 0ull) : 0ull;
+            __syncthreads();
+            uint8_t m0 = 0, m1 = 0;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                if ((vm0 & (1u << q)) && (((uint64_t) rk0[q] << 32) | ~(first + base0 + q)) > cutoff) m0 |= 1u << q;
+                if ((vm1 & (1u << q)) && (((uint64_t) rk1[q] << 32) | ~(first + base1 + q)) > cutoff) m1 |= 1u << q;
+            }
+            uint32_t total;
+            const uint32_t off = block_excl_scan_u32(sm.wsum, __popc(m0) | (__popc(m1) << 16), total);
+            const uint32_t survivors = (total & 0xffffu) + (total >> 16);
+            if (survivors <= take) {
+                if (tid == 0) *count = survivors;
+                int a = off & 0xffffu, b = (total & 0xffffu) + (off >> 16);
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    if (m0 & (1u << q)) out(a++, base0 + q, rk0[q]);
+                    if (m1 & (1u << q)) out(b++, base1 + q, rk1[q]);
+                }
+                return;
+            }
+            vm0 = m0;
+            vm1 = m1;
+        }
+    }
     sm.hist[tid] = 0u;
     sm.hist[tid + kTopThreads] = 0u;
     __syncthreads();
@@ -360,8 +389,24 @@ __device__ void top_select_f32_reg8k_stage(TopRadixShared& sm, const float* __re
     }
 
     int ties_taken = 0, out_base = 0;
-    emit_4x_ordered(sm.wsum, rk0, vm0, base0, pre, mask, want, ties_taken, out_base, out);
-    if (n > 4096) emit_4x_ordered(sm.wt, rk1, vm1, base1, pre, mask, want, ties_taken, out_base, out);
+    unsigned long long low = ~0ull;
+    auto emit = [&](int slot, int64_t i, uint32_t key) {
+        out(slot, i, key);
+        if constexpr (Cull) low = min(low, ((unsigned long long) key << 32) | ~(first + (uint32_t) i));
+    };
+    emit_4x_ordered(sm.wsum, rk0, vm0, base0, pre, mask, want, ties_taken, out_base, emit);
+    if (n > 4096) emit_4x_ordered(sm.wt, rk1, vm1, base1, pre, mask, want, ties_taken, out_base, emit);
+    if constexpr (Cull) {
+        // A full list provides take distinct witnesses for the cutoff.
+        __shared__ unsigned long long kth;
+        if (tid == 0) { *count = take; kth = ~0ull; }
+        __syncthreads();
+        const uint32_t key = __reduce_min_sync(0xffffffffu, (uint32_t) (low >> 32));
+        const uint32_t tie = __reduce_min_sync(0xffffffffu, (uint32_t) (low >> 32) == key ? (uint32_t) low : ~0u);
+        if (lane == 0) atomicMin(&kth, ((unsigned long long) key << 32) | tie);
+        __syncthreads();
+        if (tid == 0) atomicMax(bound, kth);
+    }
 }
 
 // General 3-pass (11+11+10 bit) coalesced float4 top-k over arbitrary n scores s[0..n).
@@ -448,22 +493,20 @@ __device__ void top_select_f32_stage(TopRadixShared& sm, const float* __restrict
     }
 }
 
-// Fast 3-pass (11+11+10 bit) top-k over contiguous packed uint64_t candidates ((order_key << 32) | orig_pos).
-// When chunk >= top_k, all valid entries are strictly contiguous in [0, total_valid).
-template <class Out>
+// Radix selection visits packed candidate lists in ascending position order.
+template <bool Sparse = false, class Out>
 __device__ void top_select_cand_stage(TopRadixShared& sm, const uint64_t* __restrict__ cr, int64_t total_valid,
-                                      uint32_t take, Out out) {
+                                      uint32_t take, Out out, const int* counts = nullptr, int lists = 1, int stride = 0) {
     if (take == 0u) return;
     const int tid = (int) threadIdx.x;
     const int lane = tid & 31;
     const ulonglong2* __restrict__ cr2 = reinterpret_cast<const ulonglong2*>(cr);
     const bool aligned16 = (((uintptr_t) cr) & 15u) == 0u;
-    const int64_t n4 = total_valid >> 2;
 
-    auto load4 = [&](int64_t i4, int64_t bidx, uint32_t (&ks)[4], uint8_t& vm) {
-        if (aligned16 && i4 < n4) {
-            const ulonglong2 a = cr2[2 * i4];
-            const ulonglong2 b = cr2[2 * i4 + 1];
+    auto load4 = [&](int64_t bidx, int64_t end, uint32_t (&ks)[4], uint8_t& vm) {
+        if (aligned16 && bidx + 4 <= end) {
+            const ulonglong2 a = cr2[bidx / 2];
+            const ulonglong2 b = cr2[bidx / 2 + 1];
             ks[0] = (uint32_t) (a.x >> 32);
             ks[1] = (uint32_t) (a.y >> 32);
             ks[2] = (uint32_t) (b.x >> 32);
@@ -473,7 +516,7 @@ __device__ void top_select_cand_stage(TopRadixShared& sm, const uint64_t* __rest
             vm = 0u;
 #pragma unroll
             for (int q = 0; q < 4; ++q) {
-                if (bidx + q < total_valid) {
+                if (bidx + q < end) {
                     ks[q] = (uint32_t) (cr[bidx + q] >> 32);
                     vm |= (uint8_t) (1u << q);
                 } else {
@@ -483,19 +526,27 @@ __device__ void top_select_cand_stage(TopRadixShared& sm, const uint64_t* __rest
         }
     };
 
+    auto visit = [&](auto fn) {
+        for (int list = 0, grp = 0; list < lists; ++list) {
+            const int64_t begin = Sparse ? (int64_t) list * stride : 0;
+            const int64_t end = begin + (Sparse ? counts[list] : total_valid);
+            for (int64_t base = begin; base < end; base += 4 * kTopThreads, ++grp) {
+                const int64_t bidx = base + 4 * tid;
+                uint32_t ks[4];
+                uint8_t vm = 0;
+                load4(bidx, end, ks, vm);
+                fn(bidx, grp, ks, vm);
+            }
+        }
+    };
     auto scan_hist = [&](uint32_t cur_mask, uint32_t cur_pre, int shift, uint32_t bmask) {
-        for (int64_t c0 = 0; c0 < total_valid; c0 += 4 * kTopThreads) {
-            const int64_t i4 = (c0 >> 2) + tid;
-            const int64_t bidx = i4 << 2;
-            uint32_t ks[4];
-            uint8_t vm = 0u;
-            load4(i4, bidx, ks, vm);
+        visit([&](int64_t, int, const uint32_t (&ks)[4], uint8_t vm) {
 #pragma unroll
             for (int q = 0; q < 4; ++q) {
                 const bool ok = (((vm >> q) & 1u) != 0u) && ((ks[q] & cur_mask) == cur_pre);
                 hist_add_warp(sm.hist, ok, ok ? ((ks[q] >> shift) & bmask) : 0u, lane);
             }
-        }
+        });
         __syncthreads();
     };
 
@@ -530,14 +581,9 @@ __device__ void top_select_cand_stage(TopRadixShared& sm, const uint64_t* __rest
     }
 
     int ties_taken = 0, out_base = 0;
-    for (int64_t c0 = 0, grp = 0; c0 < total_valid; c0 += 4 * kTopThreads, ++grp) {
-        const int64_t i4 = (c0 >> 2) + tid;
-        const int64_t bidx = i4 << 2;
-        uint32_t ks[4];
-        uint8_t vm = 0u;
-        load4(i4, bidx, ks, vm);
+    visit([&](int64_t bidx, int grp, const uint32_t (&ks)[4], uint8_t vm) {
         emit_4x_ordered((grp & 1) ? sm.wt : sm.wsum, ks, vm, bidx, pre, mask, want, ties_taken, out_base, out);
-    }
+    });
 }
 
 // Compact 4 contiguous register-cached candidates (order_key, orig_pos) per thread in ascending order (1 packed scan).
@@ -781,20 +827,49 @@ __global__ void __launch_bounds__(kTopThreads) idx_topk_chunk_slice_kernel(const
                                                                            const int32_t* __restrict__ pos, int top_k,
                                                                            int ch0, int chunk, int chunks,
                                                                            uint64_t* __restrict__ cand,
-                                                                           int* __restrict__ count) {
+                                                                           int* __restrict__ count, unsigned long long* bounds) {
     ::basalt::kernels::pdl_wait();
     const int local_ch = (int) blockIdx.x;
     const int ch = ch0 + local_ch;
     const int row = (int) blockIdx.y;
     const int64_t score_base = (int64_t) local_ch * chunk;
-    idx_topk_chunk_stage<true>(scores + (size_t) row * ld + score_base, row, ch, (int64_t) pos[row] + 1, top_k, chunk,
-                               chunks, cand, count);
+    const float* src = scores + (size_t) row * ld + score_base;
+    const int64_t n = (int64_t) pos[row] + 1, first = (int64_t) ch * chunk;
+    if (!bounds) {
+        idx_topk_chunk_stage<true>(src, row, ch, n, top_k, chunk, chunks, cand, count);
+        return;
+    }
+    if (n <= top_k || first >= n) return;
+    const int size = min((int64_t) chunk, n - first);
+    int* cnt = count + (size_t) row * chunks + ch;
+    uint64_t* out = cand + ((size_t) row * chunks + ch) * top_k;
+    __shared__ TopRadixShared sm;
+    top_select_f32_reg8k_stage<true>(sm, src, size, min(size, top_k),
+        [&](int slot, int64_t i, uint32_t key) { out[slot] = ((uint64_t) key << 32) | (first + i); },
+        (uint32_t) first, bounds + row, cnt, ch0 != 0);
+}
+
+template <class Out>
+__device__ int merge_sparse(TopRadixShared& sm, const uint64_t* cr, const int* counts, int lists, int top_k, Out out) {
+    int total = 0;
+    for (int i = 0; i < lists; ++i) total += counts[i];
+    if (total <= top_k) {
+        for (int i = 0, offset = 0; i < lists; ++i) {
+            const int n = counts[i];
+            for (int j = threadIdx.x; j < n; j += kTopThreads) out(offset + j, cr[(size_t) i * top_k + j]);
+            offset += n;
+        }
+    } else {
+        top_select_cand_stage<true>(sm, cr, total, top_k, [&](int rank, int64_t i, uint32_t) { out(rank, cr[i]); },
+                                    counts, lists, top_k);
+    }
+    return min(total, top_k);
 }
 
 __global__ void __launch_bounds__(kTopThreads) idx_topk_merge_kernel(const int32_t* __restrict__ pos, int top_k, int chunk,
                                                                      int chunks, const uint64_t* __restrict__ cand,
                                                                      const int* __restrict__ count,
-                                                                     int32_t* __restrict__ sel) {
+                                                                     int32_t* __restrict__ sel, bool sparse) {
     ::basalt::kernels::pdl_wait();
     const int r = blockIdx.x;
     const int64_t n = (int64_t) pos[r] + 1;
@@ -802,13 +877,17 @@ __global__ void __launch_bounds__(kTopThreads) idx_topk_merge_kernel(const int32
     const int used = (int) ((n + chunk - 1) / chunk);
     const uint64_t* cr = cand + (size_t) r * chunks * top_k;
     const int* nr = count + (size_t) r * chunks;
+    __shared__ TopRadixShared sm;
+    if (sparse) {
+        merge_sparse(sm, cr, nr, used, top_k, [&](int i, uint64_t c) { sel[(size_t) r * top_k + i] = (uint32_t) c; });
+        return;
+    }
     const int64_t total_valid = (int64_t) (used - 1) * top_k + (int64_t) nr[used - 1];
     if (total_valid <= (int64_t) top_k) {
         for (int64_t i = threadIdx.x; i < total_valid; i += kTopThreads)
             sel[(size_t) r * top_k + i] = (int32_t) (cr[i] & 0xffffffffu);
         return;
     }
-    __shared__ TopRadixShared sm;
     if (total_valid <= kTopCandRegMax) {
         top_select_cand_reg16k_stage(sm, cr, (int) total_valid, (uint32_t) top_k,
                                      [&](int rank, uint32_t, uint32_t p) { sel[(size_t) r * top_k + rank] = (int32_t) p; });
@@ -818,17 +897,13 @@ __global__ void __launch_bounds__(kTopThreads) idx_topk_merge_kernel(const int32
     }
 }
 
-// The merge in two levels once there are more chunks than one block merges well: first each block takes the top_k of up
-// to kTopMergeFan consecutive chunks' candidates, then one block per row takes the top_k of those lists. A candidate list
-// is in ascending position order and a tie goes to the lower candidate, so both levels keep the lower position: the
-// selection is the one a single merge makes.
 constexpr int kTopMergeFan = 8;
 
 __global__ void __launch_bounds__(kTopThreads) idx_topk_group_kernel(const int32_t* __restrict__ pos, int top_k, int chunk,
                                                                     int chunks, int groups,
                                                                     const uint64_t* __restrict__ cand,
                                                                     const int* __restrict__ count,
-                                                                    uint64_t* __restrict__ gcand, int* __restrict__ gcount) {
+                                                                    uint64_t* __restrict__ gcand, int* __restrict__ gcount, bool sparse) {
     ::basalt::kernels::pdl_wait();
     const int g = blockIdx.x, r = blockIdx.y;
     const int64_t n = (int64_t) pos[r] + 1;
@@ -838,6 +913,14 @@ __global__ void __launch_bounds__(kTopThreads) idx_topk_group_kernel(const int32
     if (c0 >= used) return;
     const int c1 = min(used, c0 + kTopMergeFan);
     const uint64_t* cr = cand + ((size_t) r * chunks + c0) * top_k;
+    __shared__ TopRadixShared sm;
+    if (sparse) {
+        auto* out = gcand + ((size_t) r * groups + g) * top_k;
+        const int take = merge_sparse(sm, cr, count + (size_t) r * chunks + c0, c1 - c0, top_k,
+                                      [&](int i, uint64_t c) { out[i] = c; });
+        if (threadIdx.x == 0) gcount[(size_t) r * groups + g] = take;
+        return;
+    }
     const int64_t total_valid = (int64_t) (c1 - c0 - 1) * top_k + count[(size_t) r * chunks + c1 - 1];
     const uint32_t take = (uint32_t) min((int64_t) top_k, total_valid);
     uint64_t* o = gcand + ((size_t) r * groups + g) * top_k;
@@ -846,7 +929,6 @@ __global__ void __launch_bounds__(kTopThreads) idx_topk_group_kernel(const int32
         for (int64_t i = threadIdx.x; i < total_valid; i += kTopThreads) o[i] = cr[i];
         return;
     }
-    __shared__ TopRadixShared sm;
     if (total_valid <= kTopCandRegMax) {
         top_select_cand_reg16k_stage(sm, cr, (int) total_valid, take,
                                      [&](int rank, uint32_t k, uint32_t p) { o[rank] = ((uint64_t) k << 32) | p; });
@@ -857,7 +939,7 @@ __global__ void __launch_bounds__(kTopThreads) idx_topk_group_kernel(const int32
 
 __global__ void __launch_bounds__(kTopThreads) idx_topk_merge_groups_kernel(
     const int32_t* __restrict__ pos, int top_k, int chunk, int groups, const uint64_t* __restrict__ gcand,
-    const int* __restrict__ gcount, int32_t* __restrict__ sel) {
+    const int* __restrict__ gcount, int32_t* __restrict__ sel, bool sparse) {
     ::basalt::kernels::pdl_wait();
     const int r = blockIdx.x;
     const int64_t n = (int64_t) pos[r] + 1;
@@ -865,13 +947,18 @@ __global__ void __launch_bounds__(kTopThreads) idx_topk_merge_groups_kernel(
     const int used = (int) ((n + chunk - 1) / chunk);
     const int used_groups = (used + kTopMergeFan - 1) / kTopMergeFan;
     const uint64_t* cr = gcand + (size_t) r * groups * top_k;
+    __shared__ TopRadixShared sm;
+    if (sparse) {
+        merge_sparse(sm, cr, gcount + (size_t) r * groups, used_groups, top_k,
+                     [&](int i, uint64_t c) { sel[(size_t) r * top_k + i] = (uint32_t) c; });
+        return;
+    }
     const int64_t total_valid = (int64_t) (used_groups - 1) * top_k + gcount[(size_t) r * groups + used_groups - 1];
     if (total_valid <= (int64_t) top_k) {
         for (int64_t i = threadIdx.x; i < total_valid; i += kTopThreads)
             sel[(size_t) r * top_k + i] = (int32_t) (cr[i] & 0xffffffffu);
         return;
     }
-    __shared__ TopRadixShared sm;
     if (total_valid <= kTopCandRegMax) {
         top_select_cand_reg16k_stage(sm, cr, (int) total_valid, (uint32_t) top_k,
                                      [&](int rank, uint32_t, uint32_t p) { sel[(size_t) r * top_k + rank] = (int32_t) p; });
@@ -889,7 +976,7 @@ int top_chunks(int top_k, int64_t max_keys) {
 }
 
 void launch_idx_topk_merge(const int32_t* pos, int rows, int top_k, int chunk, int chunks, void* scratch, int32_t* sel,
-                           cudaStream_t st) {
+                           cudaStream_t st, bool sparse = false) {
     auto* cand = static_cast<const uint64_t*>(scratch);
     auto* count = reinterpret_cast<const int*>(static_cast<const uint8_t*>(scratch) +
                                                (size_t) rows * chunks * top_k * sizeof(uint64_t));
@@ -900,12 +987,12 @@ void launch_idx_topk_merge(const int32_t* pos, int rows, int top_k, int chunk, i
         auto* gcand = reinterpret_cast<uint64_t*>(static_cast<uint8_t*>(scratch) + listed);
         auto* gcount = reinterpret_cast<int*>(gcand + (size_t) rows * groups * top_k);
         ::basalt::kernels::launch_pdl(idx_topk_group_kernel, dim3((unsigned) groups, (unsigned) rows), dim3(kTopThreads),
-                                      0, st, pos, top_k, chunk, chunks, groups, cand, count, gcand, gcount);
+                                      0, st, pos, top_k, chunk, chunks, groups, cand, count, gcand, gcount, sparse);
         ::basalt::kernels::launch_pdl(idx_topk_merge_groups_kernel, dim3((unsigned) rows), dim3(kTopThreads), 0, st, pos,
-                                      top_k, chunk, groups, (const uint64_t*) gcand, (const int*) gcount, sel);
+                                      top_k, chunk, groups, (const uint64_t*) gcand, (const int*) gcount, sel, sparse);
     } else {
         ::basalt::kernels::launch_pdl(idx_topk_merge_kernel, dim3((unsigned) rows), dim3(kTopThreads), 0, st, pos, top_k,
-                                      chunk, chunks, cand, count, sel);
+                                      chunk, chunks, cand, count, sel, sparse);
     }
 }
 

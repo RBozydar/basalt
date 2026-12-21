@@ -109,7 +109,8 @@ void Session::mx8(Work& w, const Mx8& m, const float* x, int rows, float* y) {
         return;
     }
     if (x) bk::native_quantize_q8_1(x, w.xq, (int) m.K, rows, stream_);
-    bk::native_mxfp8_mmvq(m.w, w.xq, y, (int) m.K, (int) m.rows, rows, stream_);
+    if (m.planar) bk::native_mxfp8_planar_mmvq(m.w, w.xq, y, (int) m.K, (int) m.rows, rows, stream_);
+    else bk::native_mxfp8_mmvq(m.w, w.xq, y, (int) m.K, (int) m.rows, rows, stream_);
 }
 
 void Session::bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y) {
@@ -390,8 +391,12 @@ void Session::window_mlp(Work& w, const Mx8& up, const Mx8& down, int rows, bool
     if (!prompt_rows(rows) && (up.K % 128) == 0 && (up.rows % 32) == 0 && g_.clamp > 0.0f) {
         if (!xq) bk::native_quantize_q8_1(w.xf, w.xq, (int) up.K, rows, stream_);
         // w.ffh is disjoint from w.xq and sized for FP32 rows (3.55x larger than Q8_1 blocks).
-        bk::native_mxfp8_mmvq_relu2_q8_1(up.w, w.xq, w.ffh, (int) up.K, (int) up.rows, rows, g_.clamp, stream_);
-        bk::native_mxfp8_mmvq(down.w, w.ffh, w.upd, (int) down.K, (int) down.rows, rows, stream_);
+        if (up.planar)
+            bk::native_mxfp8_planar_mmvq_relu2_q8_1(up.w, w.xq, w.ffh, (int) up.K, (int) up.rows, rows, g_.clamp, stream_);
+        else
+            bk::native_mxfp8_mmvq_relu2_q8_1(up.w, w.xq, w.ffh, (int) up.K, (int) up.rows, rows, g_.clamp, stream_);
+        if (down.planar) bk::native_mxfp8_planar_mmvq(down.w, w.ffh, w.upd, (int) down.K, (int) down.rows, rows, stream_);
+        else bk::native_mxfp8_mmvq(down.w, w.ffh, w.upd, (int) down.K, (int) down.rows, rows, stream_);
         return;
     }
     mx8(w, up, xq ? nullptr : w.xf, rows, w.ffh);
@@ -420,7 +425,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     // Both dense and shared MLPs consume the read in its product's activation format.
     const auto ffn = [&](const BlockWeights& b, const Mx8& up, const Mx8& down) {
         if (xq) {
-            step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
+            step({b.ffn.read, b.ffn_norm, nullptr, xq}, {}, 1);
             window_mlp(w, up, down, rows, true);
         } else {
             step({b.ffn.read, b.ffn_norm, nullptr, nullptr, prompt_->input_planes()}, {}, 1);

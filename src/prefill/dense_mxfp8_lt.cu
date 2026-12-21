@@ -73,25 +73,25 @@ __global__ void unpack_w_mxfp8_lt_kernel(const uint8_t* __restrict__ src, int64_
     }
 }
 
-// Transforms row-major activation scales a_scales [M, K/32] into cuBLASLt 128x4 tiled UE8M0 scales padded to
-// round_up(M, 128) with zero-fill and 0xFF sanitization. Each 128-thread CTA writes one 512-byte tile coalesced.
-__global__ void swizzle_a_scales_lt_kernel(const uint8_t* __restrict__ a_scales, int64_t M, int64_t K,
-                                           uint8_t* __restrict__ a_scales_tiled) {
-    const int64_t tile_m = blockIdx.x;
+// Transforms row-major scales [rows, K/32] (activations or planar weights) into cuBLASLt 128x4 tiled UE8M0 scales
+// padded to round_up(rows, 128) with zero-fill and 0xFF sanitization. Each 128-thread CTA writes one 512-byte tile coalesced.
+__global__ void swizzle_scales_lt_kernel(const uint8_t* __restrict__ scales, int64_t rows, int64_t K,
+                                         uint8_t* __restrict__ scales_tiled) {
+    const int64_t tile = blockIdx.x;
     const int64_t g = blockIdx.y;
     const int64_t k_blocks = K >> 7;
     const int tid = (int) threadIdx.x;
     const int r_in_32 = tid >> 2;
     const int sub_block = tid & 3;
-    const int64_t r = tile_m * 128 + (sub_block << 5) + r_in_32;
+    const int64_t r = tile * 128 + (sub_block << 5) + r_in_32;
     uint32_t s4 = 0u;
-    if (r < M) {
+    if (r < rows) {
         const uint32_t v = *reinterpret_cast<const uint32_t*>(
-            a_scales + (size_t) r * (size_t) (K >> 5) + ((size_t) g << 2));
+            scales + (size_t) r * (size_t) (K >> 5) + ((size_t) g << 2));
         s4 = v & ~__vcmpeq4(v, 0xffffffffu);
     }
-    const size_t tile_idx = (size_t) tile_m * (size_t) k_blocks + (size_t) g;
-    reinterpret_cast<uint32_t*>(a_scales_tiled + tile_idx * 512)[tid] = s4;
+    const size_t tile_idx = (size_t) tile * (size_t) k_blocks + (size_t) g;
+    reinterpret_cast<uint32_t*>(scales_tiled + tile_idx * 512)[tid] = s4;
 }
 
 using PlanKey = std::tuple<int, int64_t, int64_t, int64_t, int64_t, size_t>;   // dev, N, K, M, ld_dst, workspace
@@ -113,6 +113,7 @@ struct UnpackCache {
     int64_t N = 0;
     int64_t K = 0;
     void* stream = nullptr;
+    bool planar = false;
 };
 
 struct ShapeKey {
@@ -314,12 +315,12 @@ LtPlan& get_plan_locked(const Matmul& mm, int dev, int64_t N, int64_t K, int64_t
 
 }  // namespace
 
-size_t dense_lt_scratch_bytes(int64_t max_w_rows, int64_t max_w_cols, int64_t max_act_rows) {
+size_t dense_lt_scratch_bytes(int64_t max_w_rows, int64_t max_w_cols, int64_t max_act_rows, bool w_planar) {
     if (max_w_rows <= 0 || max_w_cols <= 0 || max_act_rows <= 0) return 0;
     const size_t n_pad = (size_t) ((max_w_rows + 127) / 128) * 128u;
     const size_t m_pad = (size_t) ((max_act_rows + 127) / 128) * 128u;
     const size_t k_pad = (size_t) ((max_w_cols + 127) / 128) * 128u;
-    const size_t w_codes_bytes = align256((size_t) max_w_rows * (size_t) max_w_cols);
+    const size_t w_codes_bytes = w_planar ? 0u : align256((size_t) max_w_rows * (size_t) max_w_cols);
     const size_t w_scales_bytes = align256(n_pad * (k_pad >> 5));
     const size_t a_scales_bytes = align256(m_pad * (k_pad >> 5));
     return w_codes_bytes + w_scales_bytes + a_scales_bytes + kLtWorkspaceBytes;
@@ -347,7 +348,7 @@ bool try_run_dense_lt(const Product& p, void* stream, int* heuristic) {
         return false;
 
     const uint8_t* w_ptr = p.base + p.w_off;
-    if ((reinterpret_cast<uintptr_t>(w_ptr) & 3u) != 0u ||
+    if ((reinterpret_cast<uintptr_t>(w_ptr) & (p.w_planar ? 15u : 3u)) != 0u ||
         (reinterpret_cast<uintptr_t>(p.act) & 15u) != 0u ||
         (!relu && (reinterpret_cast<uintptr_t>(p.dst) & 15u) != 0u) ||
         (reinterpret_cast<uintptr_t>(p.lt_scratch) & 255u) != 0u)
@@ -371,7 +372,7 @@ bool try_run_dense_lt(const Product& p, void* stream, int* heuristic) {
     const int64_t M = p.act_rows;
     const size_t n_pad = (size_t) ((N + 127) / 128) * 128u;
     const size_t m_pad = (size_t) ((M + 127) / 128) * 128u;
-    const size_t w_codes_bytes = align256((size_t) N * (size_t) K);
+    const size_t w_codes_bytes = p.w_planar ? 0u : align256((size_t) N * (size_t) K);
     const size_t w_scales_bytes = align256(n_pad * (size_t) (K >> 5));
     const size_t a_scales_bytes = align256(m_pad * (size_t) (K >> 5));
 
@@ -390,7 +391,7 @@ bool try_run_dense_lt(const Product& p, void* stream, int* heuristic) {
     } else if (p.lt_scratch_bytes < fixed + ws) return false;
 
     auto* base_scr = static_cast<uint8_t*>(p.lt_scratch);
-    uint8_t* w_codes = base_scr;
+    const uint8_t* w_codes = p.w_planar ? w_ptr : base_scr;
     uint8_t* w_scales = base_scr + w_codes_bytes;
     uint8_t* a_scales_tiled = w_scales + w_scales_bytes;
     uint8_t* lt_ws = a_scales_tiled + a_scales_bytes;
@@ -407,17 +408,21 @@ bool try_run_dense_lt(const Product& p, void* stream, int* heuristic) {
     cublasLtHandle_t handle = g_lt_handle[dev];
     UnpackCache& uc = g_unpack[dev];
     const bool w_hit = uc.scratch == p.lt_scratch && uc.w_ptr == w_ptr &&
-                       uc.N == N && uc.K == K && uc.stream == stream;
+                       uc.N == N && uc.K == K && uc.stream == stream && uc.planar == p.w_planar;
     if (!w_hit) {
         const dim3 wgrid((unsigned) (n_pad >> 7), (unsigned) (K >> 7));
-        unpack_w_mxfp8_lt_kernel<<<wgrid, 256, 0, cu_st>>>(w_ptr, N, K, w_codes, w_scales);
+        if (p.w_planar) {
+            swizzle_scales_lt_kernel<<<wgrid, 128, 0, cu_st>>>(w_ptr + (size_t) N * (size_t) K, N, K, w_scales);
+        } else {
+            unpack_w_mxfp8_lt_kernel<<<wgrid, 256, 0, cu_st>>>(w_ptr, N, K, base_scr, w_scales);
+        }
         ck(cudaGetLastError(), "unpack weights");
     }
 
     const auto* a_codes = static_cast<const uint8_t*>(p.act);
     const uint8_t* a_scales = a_codes + scale_off(M, K);
     const dim3 agrid((unsigned) (m_pad >> 7), (unsigned) (K >> 7));
-    swizzle_a_scales_lt_kernel<<<agrid, 128, 0, cu_st>>>(a_scales, M, K, a_scales_tiled);
+    swizzle_scales_lt_kernel<<<agrid, 128, 0, cu_st>>>(a_scales, M, K, a_scales_tiled);
     ck(cudaGetLastError(), "swizzle scales");
 
     const void* a_sp = w_scales;
@@ -440,7 +445,7 @@ bool try_run_dense_lt(const Product& p, void* stream, int* heuristic) {
         if (relu) quantize_relu2_strip(p, dst, first, rows, cu_st);
     }
 
-    uc = {p.lt_scratch, w_ptr, N, K, stream};
+    uc = {p.lt_scratch, w_ptr, N, K, stream, p.w_planar};
     return true;
 }
 

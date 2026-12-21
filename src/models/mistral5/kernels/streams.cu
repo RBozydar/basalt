@@ -1,8 +1,8 @@
 // src/models/mistral5/kernels/streams.cu - the wide residual's step: a sublayer's write into the streams and the next
 // reads through their norms, one launch; and the squared ReLU with its q8_1 codes
-// (basalt/models/mistral5/kernels.hpp). A cluster of blocks per row, each a slice of it; a thread holds the same values of
-// every stream, so the write and the reads need no other thread until the norms' sums, which add in a fixed order (the
-// blocks' through each other's shared memory): a row's bits do not depend on the rows beside it.
+// (basalt/models/mistral5/kernels.hpp). One CTA of kSplit * kThreads (1,024) threads per row: each slice of kThreads
+// holds consecutive strides of the row, and the norms' sums reduce in a fixed order (warps in order within each slice,
+// then slices 0..kSplit-1 in order), so a row's bits never depend on the rows beside it.
 #include "basalt/models/mistral5/kernels.hpp"
 
 #include "basalt/kernels/bf16_bits.hpp"
@@ -10,7 +10,6 @@
 #include "basalt/prefill/mxfp8_scale.cuh"
 #include "q8_1_put.cuh"
 
-#include <cooperative_groups.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -21,11 +20,9 @@ namespace basalt::models::mistral5 {
 namespace {
 
 namespace bk = basalt::kernels;
-namespace cg = cooperative_groups;
 
-constexpr int kSplit = 8;      // blocks a row: a cluster, their norms' sums through each other's shared memory
+constexpr int kSplit = 8;
 constexpr int kThreads = 128;
-constexpr int kStepRowsFrom = 256;   // rows from which stream_step runs a block a row
 constexpr int kPer = 4;        // values a thread at most: rows of up to kSplit * kThreads * kPer = 4,096
 
 __device__ __forceinline__ float sigmoidf(float x) { return 1.0f / (1.0f + expf(-x)); }
@@ -38,208 +35,198 @@ struct StepArgs {
     StreamRead read[2];
 };
 
-// Row blockIdx.y, its slice blockIdx.x of width / kSplit values (thread t its values t + kThreads k).
-template <int Width>
-__device__ __forceinline__ void step(const StepArgs& a, int r, int slice) {
-    // A full slice has the same number of values on every lane. Only a partial slice needs bounds tests.
+// One CTA of kSplit * kThreads threads per row, specialized on Width (3072 -> per=3, no bounds checks), WRITE, READS,
+// and direct MXFP8 output. Sigmoid/retain coefficients are computed once in warp 0 into shared memory before pdl_wait
+// (bit-exact with device sigmoidf); reduction order is warp XOR -> slice warps 0..3 -> slices 0..7.
+template <int Width, bool WRITE, int READS, bool MX>
+__global__ void __launch_bounds__(kSplit * kThreads) step_rows_kernel(const StepArgs a) {
+    static_assert(Width % (kSplit * kThreads) == 0);
+    static_assert(READS >= 0 && READS <= 2);
+    static_assert(!MX || READS == 1);
     constexpr bool full = Width != 0;
     constexpr int per = full ? Width / (kSplit * kThreads) : kPer;
-    static_assert(Width % (kSplit * kThreads) == 0);
-    __shared__ float2 part[kThreads / 32];
+    __shared__ float s_wr[kStreams];
+    __shared__ float s_ret[kStreams];
+    __shared__ float s_f[READS > 0 ? READS : 1][kStreams];
+    __shared__ float2 part[kSplit][kThreads / 32];
     __shared__ float2 slice_sum[kSplit];
-    const int W = full ? Width : a.width, n = W / kSplit, base = slice * n;
-    // the sublayers' gates and norms are weights: in registers before the wait, during the previous kernel's tail
-    float wr[kStreams], ret[kStreams];
-    if (a.write) {
-#pragma unroll
-        for (int s = 0; s < kStreams; ++s) {
-            wr[s] = 2.0f * sigmoidf(a.write[s]);
-            ret[s] = 1.0f - a.max_forget * sigmoidf(-a.retain[s]);
+    __shared__ float s_inv[READS > 0 ? READS : 1];
+
+    const int tid = (int) threadIdx.x;
+    // Compute the 3 stream gate/retain/read scalars once in warp 0 during the predecessor's PDL tail.
+    if (tid < kStreams) {
+        if constexpr (WRITE) {
+            s_wr[tid] = 2.0f * sigmoidf(a.write[tid]);
+            s_ret[tid] = 1.0f - a.max_forget * sigmoidf(-a.retain[tid]);
         }
+        if constexpr (READS >= 1) s_f[0][tid] = sigmoidf(a.read[0].logit[tid]);
+        if constexpr (READS >= 2) s_f[1][tid] = sigmoidf(a.read[1].logit[tid]);
     }
-    float f[2][kStreams], nrm[2][per];
-#pragma unroll
-    for (int j = 0; j < 2; ++j) {
-#pragma unroll
-        for (int s = 0; s < kStreams; ++s) f[j][s] = j < a.reads ? sigmoidf(a.read[j].logit[s]) : 0.f;
-#pragma unroll
-        for (int k = 0; k < per; ++k)
-            nrm[j][k] = j < a.reads && (full || threadIdx.x + k * kThreads < n) ? a.read[j].norm[base + threadIdx.x + k * kThreads] : 0.f;
-    }
+    __syncthreads();
     bk::pdl_wait();
+
+    const int r = (int) blockIdx.x;
+    const int W = full ? Width : a.width;
+    const int n = full ? (Width / kSplit) : (W / kSplit);
+    const int sl = tid >> 7, tt = tid & 127;
+    const int base = sl * n;
     float* x = a.streams + (size_t) r * kStreams * W;
-    float v[kStreams][per];
-#pragma unroll
-    for (int k = 0; k < per; ++k) {
-        const int i = base + threadIdx.x + k * kThreads;
-        if (!full && threadIdx.x + k * kThreads >= n) break;
-        float u = 0.f;
-        if (a.write) {
-            u = a.update[(size_t) r * W + i];
-            if (a.update2) u += a.update2[(size_t) r * W + i];
-        }
+
+    float wr[kStreams], ret[kStreams];
+    if constexpr (WRITE) {
 #pragma unroll
         for (int s = 0; s < kStreams; ++s) {
-            float xs = x[(size_t) s * W + i];
-            if (a.write) {
-                xs = xs * ret[s] + u * wr[s];
-                x[(size_t) s * W + i] = xs;
-            }
-            v[s][k] = xs;
+            wr[s] = s_wr[s];
+            ret[s] = s_ret[s];
         }
     }
-    bk::pdl_launch_dependents();
-    if (a.reads == 0) return;   // every block of the cluster returns here: no cluster barrier below is waited for
-    float o[2][per], ss[2] = {0.f, 0.f};
-#pragma unroll
-    for (int k = 0; k < per; ++k) {
-        const bool in = (full || threadIdx.x + k * kThreads < n);
-#pragma unroll
-        for (int j = 0; j < 2; ++j) {
-            float t = 0.f;
-            if (in)
-#pragma unroll
-                for (int s = 0; s < kStreams; ++s) t += f[j][s] * v[s][k];
-            o[j][k] = t;
-            ss[j] += t * t;
-        }
-    }
-    // the row's sums: each block's in warp order, then the cluster's in block order
-#pragma unroll
-    for (int o2 = 16; o2; o2 >>= 1) {
-        ss[0] += __shfl_xor_sync(0xffffffffu, ss[0], o2);
-        ss[1] += __shfl_xor_sync(0xffffffffu, ss[1], o2);
-    }
-    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = make_float2(ss[0], ss[1]);
-    cg::cluster_group cl = cg::this_cluster();
-    // Every destination must have started before its first remote write. Send this
-    // slice to each block once so all its warps can sum the slices locally.
-    cl.sync();
-    if (threadIdx.x < kSplit) {
-        float2 t = make_float2(0.f, 0.f);
-        for (int w = 0; w < kThreads / 32; ++w) t.x += part[w].x, t.y += part[w].y;
-        *cl.map_shared_rank(slice_sum + slice, threadIdx.x) = t;
-    }
-    cl.sync();
-    float2 tot = make_float2(0.f, 0.f);
-    for (int b = 0; b < kSplit; ++b) tot.x += slice_sum[b].x, tot.y += slice_sum[b].y;
-    const float inv[2] = {1.0f / sqrtf(tot.x / (float) W + a.eps), 1.0f / sqrtf(tot.y / (float) W + a.eps)};
-#pragma unroll
-    for (int j = 0; j < 2; ++j) {
-        if (j >= a.reads) break;
-        const StreamRead& rd = a.read[j];
+
+    if constexpr (READS == 0) {
 #pragma unroll
         for (int k = 0; k < per; ++k) {
-            if (!full && threadIdx.x + k * kThreads >= n) break;
-            const int i = base + threadIdx.x + k * kThreads;
-            const float y = o[j][k] * inv[j] * nrm[j][k];
-            rd.out[(size_t) r * W + i] = y;
-            if (rd.out_q) q8_1_put(y, static_cast<Q81*>(rd.out_q) + (size_t) r * (W / 32), i);
+            if constexpr (!full) {
+                if (tt + k * kThreads >= n) break;
+            }
+            const int i = base + tt + k * kThreads;
+            float u = a.update[(size_t) r * W + i];
+            if (a.update2) u += a.update2[(size_t) r * W + i];
+#pragma unroll
+            for (int s = 0; s < kStreams; ++s) {
+                const float xs = x[(size_t) s * W + i] * ret[s] + u * wr[s];
+                x[(size_t) s * W + i] = xs;
+            }
+        }
+        bk::pdl_launch_dependents();
+        return;
+    } else {
+        float v[kStreams][per];
+#pragma unroll
+        for (int k = 0; k < per; ++k) {
+            if constexpr (!full) {
+                if (tt + k * kThreads >= n) break;
+            }
+            const int i = base + tt + k * kThreads;
+            float u = 0.f;
+            if constexpr (WRITE) {
+                u = a.update[(size_t) r * W + i];
+                if (a.update2) u += a.update2[(size_t) r * W + i];
+            }
+#pragma unroll
+            for (int s = 0; s < kStreams; ++s) {
+                float xs = x[(size_t) s * W + i];
+                if constexpr (WRITE) {
+                    xs = xs * ret[s] + u * wr[s];
+                    x[(size_t) s * W + i] = xs;
+                }
+                v[s][k] = xs;
+            }
+        }
+        bk::pdl_launch_dependents();
+
+        float f[READS][kStreams];
+#pragma unroll
+        for (int j = 0; j < READS; ++j)
+#pragma unroll
+            for (int s = 0; s < kStreams; ++s) f[j][s] = s_f[j][s];
+
+        float o[READS][per];
+        float ss0 = 0.f, ss1 = 0.f;
+#pragma unroll
+        for (int k = 0; k < per; ++k) {
+            const bool in = full || (tt + k * kThreads < n);
+            {
+                float t = 0.f;
+                if (in)
+#pragma unroll
+                    for (int s = 0; s < kStreams; ++s) t += f[0][s] * v[s][k];
+                o[0][k] = t;
+                ss0 += t * t;
+            }
+            if constexpr (READS == 2) {
+                float t = 0.f;
+                if (in)
+#pragma unroll
+                    for (int s = 0; s < kStreams; ++s) t += f[1][s] * v[s][k];
+                o[1][k] = t;
+                ss1 += t * t;
+            }
+        }
+#pragma unroll
+        for (int o2 = 16; o2; o2 >>= 1) {
+            ss0 += __shfl_xor_sync(0xffffffffu, ss0, o2);
+            if constexpr (READS == 2) ss1 += __shfl_xor_sync(0xffffffffu, ss1, o2);
+        }
+        if ((tt & 31) == 0) part[sl][tt >> 5] = make_float2(ss0, ss1);
+        __syncthreads();
+        if (tid < 32) {
+            if (tid < kSplit) {
+                float t0 = 0.f, t1 = 0.f;
+#pragma unroll
+                for (int w = 0; w < kThreads / 32; ++w) {
+                    t0 += part[tid][w].x;
+                    if constexpr (READS == 2) t1 += part[tid][w].y;
+                }
+                slice_sum[tid] = make_float2(t0, t1);
+            }
+            __syncwarp();
+            if (tid == 0) {
+                float tot0 = 0.f, tot1 = 0.f;
+#pragma unroll
+                for (int b = 0; b < kSplit; ++b) {
+                    tot0 += slice_sum[b].x;
+                    if constexpr (READS == 2) tot1 += slice_sum[b].y;
+                }
+                s_inv[0] = 1.0f / sqrtf(tot0 / (float) W + a.eps);
+                if constexpr (READS == 2) s_inv[1] = 1.0f / sqrtf(tot1 / (float) W + a.eps);
+            }
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int j = 0; j < READS; ++j) {
+            const float inv = s_inv[j];
+            const StreamRead& rd = a.read[j];
+#pragma unroll
+            for (int k = 0; k < per; ++k) {
+                if constexpr (!full) {
+                    if (tt + k * kThreads >= n) break;
+                }
+                const int i = base + tt + k * kThreads;
+                const float y = o[j][k] * inv * rd.norm[i];
+                const size_t col = (size_t) r * W + i;
+                if constexpr (MX) {
+                    prefill::mxfp8::put_block(y, rd.out_mx, col, gridDim.x, W);
+                } else if (rd.out_bf16) {
+                    // Each projection rounds the normed value directly, before it leaves the register.
+                    rd.out_bf16[col] = bk::bf16_from_f32(y);
+                    prefill::mxfp8::put_block(y, rd.out_mx, col, gridDim.x, W);
+                } else if (rd.out_mx) {
+                    prefill::mxfp8::put_block(y, rd.out_mx, col, gridDim.x, W);
+                } else {
+                    if (rd.out) rd.out[col] = y;
+                    if (rd.out_q) q8_1_put(y, static_cast<Q81*>(rd.out_q) + (size_t) r * (W / 32), i);
+                }
+            }
         }
     }
 }
 
 template <int Width>
-__global__ void __cluster_dims__(kSplit, 1, 1) __launch_bounds__(kThreads) step_kernel(const StepArgs a) {
-    step<Width>(a, blockIdx.y, blockIdx.x);
-}
-
-// step_kernel for many rows: a row a block of kSplit * kThreads threads (no cluster), slice b of it threads b * kThreads ..
-// and the sums in the same order (a slice's warps in order, then the slices in order), so the same bits.
-template <bool MX>
-__global__ void __launch_bounds__(kSplit * kThreads) step_rows_kernel(const StepArgs a) {
-    __shared__ float2 part[kSplit][kThreads / 32];
-    __shared__ float2 slice_sum[kSplit];
-    bk::pdl_wait();
-    const int r = blockIdx.x, W = a.width, n = W / kSplit, sl = threadIdx.x / kThreads, tt = threadIdx.x % kThreads;
-    const int base = sl * n;
-    float* x = a.streams + (size_t) r * kStreams * W;
-    float v[kStreams][kPer];
-    float wr[kStreams], ret[kStreams];
-    if (a.write) {
-#pragma unroll
-        for (int s = 0; s < kStreams; ++s) {
-            wr[s] = 2.0f * sigmoidf(a.write[s]);
-            ret[s] = 1.0f - a.max_forget * sigmoidf(-a.retain[s]);
+void dispatch_step(const StepArgs& a, int rows, bool write, int n_reads, bool mx, cudaStream_t s) {
+    const dim3 grid((unsigned) rows), block(kSplit * kThreads);
+    if (n_reads == 0) {
+        if (write) bk::launch_pdl(step_rows_kernel<Width, true, 0, false>, grid, block, 0, s, a);
+    } else if (n_reads == 1) {
+        if (write) {
+            if (mx) bk::launch_pdl(step_rows_kernel<Width, true, 1, true>, grid, block, 0, s, a);
+            else bk::launch_pdl(step_rows_kernel<Width, true, 1, false>, grid, block, 0, s, a);
+        } else {
+            if (mx) bk::launch_pdl(step_rows_kernel<Width, false, 1, true>, grid, block, 0, s, a);
+            else bk::launch_pdl(step_rows_kernel<Width, false, 1, false>, grid, block, 0, s, a);
         }
-    }
-#pragma unroll
-    for (int k = 0; k < kPer; ++k) {
-        const int i = base + tt + k * kThreads;
-        if (tt + k * kThreads >= n) break;
-        float u = 0.f;
-        if (a.write) {
-            u = a.update[(size_t) r * W + i];
-            if (a.update2) u += a.update2[(size_t) r * W + i];
-        }
-#pragma unroll
-        for (int s = 0; s < kStreams; ++s) {
-            float xs = x[(size_t) s * W + i];
-            if (a.write) {
-                xs = xs * ret[s] + u * wr[s];
-                x[(size_t) s * W + i] = xs;
-            }
-            v[s][k] = xs;
-        }
-    }
-    bk::pdl_launch_dependents();
-    if (a.reads == 0) return;
-    float f[2][kStreams];
-#pragma unroll
-    for (int j = 0; j < (MX ? 1 : 2); ++j)
-#pragma unroll
-        for (int s = 0; s < kStreams; ++s) f[j][s] = j < a.reads ? sigmoidf(a.read[j].logit[s]) : 0.f;
-    float o[2][kPer], ss[2] = {0.f, 0.f};
-#pragma unroll
-    for (int k = 0; k < kPer; ++k) {
-        const bool in = tt + k * kThreads < n;
-#pragma unroll
-        for (int j = 0; j < (MX ? 1 : 2); ++j) {
-            float t = 0.f;
-            if (in)
-#pragma unroll
-                for (int s = 0; s < kStreams; ++s) t += f[j][s] * v[s][k];
-            o[j][k] = t;
-            ss[j] += t * t;
-        }
-    }
-#pragma unroll
-    for (int o2 = 16; o2; o2 >>= 1) {
-        ss[0] += __shfl_xor_sync(0xffffffffu, ss[0], o2);
-        ss[1] += __shfl_xor_sync(0xffffffffu, ss[1], o2);
-    }
-    if ((tt & 31) == 0) part[sl][tt >> 5] = make_float2(ss[0], ss[1]);
-    __syncthreads();
-    if (tt == 0) {
-        float2 t = make_float2(0.f, 0.f);
-        for (int w = 0; w < kThreads / 32; ++w) t.x += part[sl][w].x, t.y += part[sl][w].y;
-        slice_sum[sl] = t;
-    }
-    __syncthreads();
-    float2 tot = make_float2(0.f, 0.f);
-    for (int b = 0; b < kSplit; ++b) tot.x += slice_sum[b].x, tot.y += slice_sum[b].y;
-    const float inv[2] = {1.0f / sqrtf(tot.x / (float) W + a.eps), 1.0f / sqrtf(tot.y / (float) W + a.eps)};
-#pragma unroll
-    for (int j = 0; j < (MX ? 1 : 2); ++j) {
-        if (j >= a.reads) break;
-        const StreamRead& rd = a.read[j];
-#pragma unroll
-        for (int k = 0; k < kPer; ++k) {
-            if (tt + k * kThreads >= n) break;
-            const int i = base + tt + k * kThreads;
-            const float y = o[j][k] * inv[j] * rd.norm[i];
-            const size_t col = (size_t) r * W + i;
-            if constexpr (MX) {
-                prefill::mxfp8::put_block(y, rd.out_mx, col, gridDim.x, W);
-            } else if (rd.out_bf16) {
-                // Each projection rounds the normed value directly, before it leaves the register.
-                rd.out_bf16[col] = bk::bf16_from_f32(y);
-                prefill::mxfp8::put_block(y, rd.out_mx, col, gridDim.x, W);
-            } else {
-                rd.out[col] = y;
-                if (rd.out_q) q8_1_put(y, static_cast<Q81*>(rd.out_q) + (size_t) r * (W / 32), i);
-            }
-        }
+    } else {
+        if (write) bk::launch_pdl(step_rows_kernel<Width, true, 2, false>, grid, block, 0, s, a);
+        else bk::launch_pdl(step_rows_kernel<Width, false, 2, false>, grid, block, 0, s, a);
     }
 }
 
@@ -275,15 +262,9 @@ void stream_step(float* streams, const float* update, const float* update2, cons
         throw std::runtime_error("mistral5 stream_step: width, reads or update");
     StepArgs a{streams, update, update2, write, retain, max_forget, eps, width, n_reads, {}};
     for (int j = 0; j < n_reads; ++j) a.read[j] = reads[j];
-    const bool gdp = n_reads && reads[n_reads - 1].out_bf16;
-    if (!gdp && n_reads == 1 && reads[0].out_mx)
-        bk::launch_pdl(step_rows_kernel<true>, dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (cudaStream_t) stream, a);
-    else if (gdp || rows >= kStepRowsFrom)   // a block a row, the same sums in the same order
-        bk::launch_pdl(step_rows_kernel<false>, dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (cudaStream_t) stream, a);
-    else {
-        auto kernel = width == 3072 ? step_kernel<3072> : step_kernel<0>;
-        bk::launch_pdl(kernel, dim3(kSplit, (unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, a);
-    }
+    const bool mx = n_reads == 1 && reads[0].out_mx && !reads[0].out_bf16;
+    if (width == 3072) dispatch_step<3072>(a, rows, write != nullptr, n_reads, mx, (cudaStream_t) stream);
+    else dispatch_step<0>(a, rows, write != nullptr, n_reads, mx, (cudaStream_t) stream);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("mistral5 stream_step: ") + cudaGetErrorString(e));
 }

@@ -170,11 +170,22 @@ void native_iq4_nl_mmvq(const void* weights, const void* x_q8_1, float* y,
 /// times d_x d_w into fp32, in one fixed order (src/kernels/cuda/native_mmvq_mx.cu). n_out a multiple of 16, any ncols;
 /// every column bitwise equal to a single-column call.
 void native_mxfp8_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
+/// Repacks a row-major block_mxfp8 matrix [n_out x n_in] into planar MXFP8 layout: E4M3 codes [n_out x n_in] followed
+/// at offset n_out * n_in by raw UE8M0 scales [n_out x (n_in / 32)] (identical byte count). Requires n_in % 128 == 0,
+/// n_out % 16 == 0, non-overlapping src and dst, both 16-byte aligned.
+void native_mxfp8_pack_planar(const void* src, void* dst, int n_in, int n_out, void* stream);
+/// Planar MXFP8 MMVQ (codes [n_out x n_in] followed by scales [n_out x (n_in / 32)], 16-byte aligned). Bitwise
+/// identical to native_mxfp8_mmvq on the repacked block_mxfp8 matrix.
+void native_mxfp8_planar_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
+                              void* stream);
 /// MXFP8 MMVQ fused with squared clamped ReLU (relu(cap * tanh(u / cap))^2) quantized directly to Q8_1 blocks in
 /// `y_q8_1` (disjoint from `x_q8_1`). Bitwise identical to native_mxfp8_mmvq followed by relu2_q8_1.
 /// Requires n_in a positive multiple of 128, n_out a positive multiple of 32, ncols > 0, cap > 0.
 void native_mxfp8_mmvq_relu2_q8_1(const void* weights, const void* x_q8_1, void* y_q8_1, int n_in, int n_out,
                                   int ncols, float cap, void* stream);
+/// Planar MXFP8 variant of native_mxfp8_mmvq_relu2_q8_1 (16-byte aligned planar weights); bitwise identical.
+void native_mxfp8_planar_mmvq_relu2_q8_1(const void* weights, const void* x_q8_1, void* y_q8_1, int n_in, int n_out,
+                                         int ncols, float cap, void* stream);
 /// Two equal-shape MXFP8 matrices sharing one Q8_1 activation buffer in one launch: each output is bitwise equal to its
 /// own native_mxfp8_mmvq call.
 void native_mxfp8_mmvq_pair(const void* weights0, const void* weights1, const void* x_q8_1, float* y0, float* y1,

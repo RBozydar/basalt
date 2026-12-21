@@ -177,9 +177,12 @@ uint64_t PromptPath::work_bytes(int rows) const { return buffer_bytes_for(m_.geo
 size_t PromptPath::dense_lt_bytes(int rows) const {
     if (rows < 512) return 0;
     size_t need = 0;
-    auto consider = [&](const Mx8& m) {
-        if (m.w && m.rows >= 512 && m.K >= 128 && m.rows % 128 == 0 && m.K % 128 == 0)
-            need = std::max(need, mx::dense_lt_scratch_bytes(m.rows, m.K, rows));
+    auto consider = [&](const Mx8& m, bool relu = false) {
+        if (m.w && m.rows >= 512 && m.K >= 128 && m.rows % 128 == 0 && m.K % 128 == 0) {
+            size_t b = mx::dense_lt_scratch_bytes(m.rows, m.K, rows, m.planar);
+            if (relu && m.planar) b += (size_t) std::min<int64_t>(rows, 1024) * (size_t) m.rows * sizeof(float);
+            need = std::max(need, b);
+        }
     };
     for (const BlockWeights& bw : m_.blocks()) {
         if (bw.b.kind == Kind::Gdp) {
@@ -190,15 +193,20 @@ size_t PromptPath::dense_lt_bytes(int rows) const {
             consider(bw.sdsa.out);
             consider(bw.sdsa.idx_q);
         } else if (bw.b.kind == Kind::Mlp) {
+            consider(bw.up, true);
             consider(bw.down);
         }
-        if (bw.b.moe >= 0) consider(bw.moe.sh_down);
+        if (bw.b.moe >= 0) {
+            consider(bw.moe.sh_up, true);
+            consider(bw.moe.sh_down);
+        }
     }
     if (const MtpWeights* mtp = m_.mtp()) {
         consider(mtp->eh);
         consider(mtp->sdsa.qkv);
         consider(mtp->sdsa.out);
         consider(mtp->sdsa.idx_q);
+        consider(mtp->moe.sh_up, true);
         consider(mtp->moe.sh_down);
     }
     return need;
@@ -769,6 +777,7 @@ mx::Product PromptPath::one(const Mx8& m, const void* act, int rows) const {
     p.bounds = bounds1_;
     p.blk_off = blk1_;
     p.blocks = mx::max_blocks(rows, 1);
+    p.w_planar = m.planar;
     p.lt_scratch = lt_scratch_;
     p.lt_scratch_bytes = lt_scratch_bytes_;
     return p;
