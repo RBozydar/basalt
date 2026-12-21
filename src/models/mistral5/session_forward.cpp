@@ -16,7 +16,6 @@
 #include "models/mistral5/prompt.hpp"
 
 #include <cmath>
-#include <cstdlib>
 #include <utility>
 
 namespace basalt::models::mistral5 {
@@ -245,12 +244,8 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
                     if (tpass >= 32) tpass = (tpass / 32) * 32;
                     while (tpass > 32 && idx_topk_scratch_bytes(tpass, g_.top_k, kb) > top_cap) tpass -= 32;
                     if (idx_topk_scratch_bytes(tpass, g_.top_k, kb) > top_cap) tpass = std::min(nrows, pass);
-                    static const bool no_planar = [] {
-                        const char* v = std::getenv("BASALT_SDSA_NO_PLANAR");
-                        return v && v[0] == '1' && v[1] == '\0';
-                    }();
                     IdxPlanarKeys planar;
-                    if (!no_planar && nrows >= 64 && prompt_->scratch_buf() && prompt_->scratch_bytes() > 256) {
+                    if (nrows >= 64 && prompt_->scratch_buf() && prompt_->scratch_bytes() > 256) {
                         const size_t capacity = (prompt_->scratch_bytes() - 256) / kIdxRowBytes / chunk_keys * chunk_keys;
                         const int count = (int) std::min((size_t) kb, capacity);
                         if (count > 0) {

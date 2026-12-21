@@ -95,8 +95,8 @@ __device__ __forceinline__ uint32_t ld_mx_u32(const void* p) {
 }
 #endif
 
-// Read-only loads can move before a grid dependency wait. Use coherent reads
-// of the activations when an independent weight prefetch precedes the wait.
+// Non-coherent read-only loads (__ldg) can bypass L1 coherence or move before a grid dependency wait;
+// use coherent loads for PDL producer-written activations.
 template <bool COHERENT, class T>
 __device__ __forceinline__ T mx_input(const T* p) {
     if constexpr (COHERENT) return *p;
@@ -432,46 +432,25 @@ __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base
 template <int TY, int CT, int WPB, bool BF16_U4, int RPB = 16, int Width = 0>
 __global__ void __launch_bounds__(32 * WPB, (WPB == 16 && CT == 1) ? 2 : 1) mx_mmvq_kernel(
     const uint8_t* __restrict__ W, const uint32_t* X, float* __restrict__ Y, int n_in, int n_out, int ncols) {
-    constexpr bool kPrefetch = (TY == 46 && Width == 1536);
     __shared__ float s_part[8 * RPB * (WPB + 1)];
     pdl_launch_dependents();
-    if constexpr (kPrefetch) {
-        const int64_t rb = Width ? row_bytes<46>(Width) : row_bytes<46>(n_in);
+    if constexpr (TY == 46 && Width == 1536) {
+        // Each of the first RPB warps prefetches one short weight row while the producer finishes the activations.
+        static_assert(WPB >= RPB);
+        constexpr int64_t rb = row_bytes<46>(1536);
         const int wp = (int) threadIdx.x >> 5;
         const int lane = (int) threadIdx.x & 31;
-        if constexpr (Width == 1536) {
-            // Each of the first RPB warps prefetches one short weight row while the producer finishes the activations.
-            static_assert(WPB >= RPB);
-            if (wp < RPB) {
-                const int row = (int) blockIdx.x * RPB + wp;
-                const int off = lane * 128;
-                if (off < rb)
-                    asm volatile("prefetch.global.L2 [%0];" :: "l"(W + (int64_t) row * rb + off));
-            }
-        } else if constexpr (WPB >= RPB) {
-            // First 512 B (4 cachelines, covering the initial superblocks) of each of the RPB rows.
-            if (wp < RPB && lane < 4) {
-                const int row = (int) blockIdx.x * RPB + wp;
-                const int off = lane * 128;
-                if (off < rb)
-                    asm volatile("prefetch.global.L2 [%0];" :: "l"(W + (int64_t) row * rb + off));
-            }
-        } else {
-            // WPB == 8, RPB == 16: each warp prefetches 512 B of two rows.
-            if (lane < 4) {
-                const int off = lane * 128;
-                if (off < rb) {
-                    const int row0 = (int) blockIdx.x * RPB + wp;
-                    asm volatile("prefetch.global.L2 [%0];" :: "l"(W + (int64_t) row0 * rb + off));
-                    asm volatile("prefetch.global.L2 [%0];" :: "l"(W + (int64_t) (row0 + WPB) * rb + off));
-                }
-            }
+        if (wp < RPB) {
+            const int row = (int) blockIdx.x * RPB + wp;
+            const int off = lane * 128;
+            if (off < rb)
+                asm volatile("prefetch.global.L2 [%0];" :: "l"(W + (int64_t) row * rb + off));
         }
     }
     pdl_wait();
     if constexpr (Width) n_in = Width;
     const int64_t x_col_words = (int64_t) (n_in / 32) * 9;
-    mx_mmvq_stage<TY, CT, WPB, BF16_U4, RPB, false, kPrefetch>(
+    mx_mmvq_stage<TY, CT, WPB, BF16_U4, RPB, false, (TY == 46)>(
         W, X, Y, n_in, ncols, x_col_words, (int64_t) n_out, (int) blockIdx.x * RPB, (int) blockIdx.y * 8 * CT,
         (int) threadIdx.x, s_part);
 }
@@ -494,11 +473,11 @@ __global__ void __launch_bounds__(512, CT == 1 ? 2 : 1) mx_mmvq_relu2_q8_1_kerne
     pdl_wait();
     if constexpr (Width) n_in = Width;
     const int64_t x_col_words = (int64_t) (n_in / 32) * 9;
-    mx_mmvq_stage<46, CT, WPB, false, RPB, false, false, true>(
+    mx_mmvq_stage<46, CT, WPB, false, RPB, false, true, true>(
         W, X, &s_h[0][0], n_in, ncols, x_col_words, 33, row0, col0, tid, s_part);
     __syncthreads();
     pdl_launch_dependents();
-    mx_mmvq_stage<46, CT, WPB, false, RPB, false, false, true>(
+    mx_mmvq_stage<46, CT, WPB, false, RPB, false, true, true>(
         W, X, &s_h[0][0] + 16, n_in, ncols, x_col_words, 33, row0 + 16, col0, tid, s_part);
     __syncthreads();
 #pragma unroll

@@ -300,7 +300,7 @@ __device__ __forceinline__ void key_tile_cpasync(bool aligned16, const uint8_t* 
                 const int64_t ckey = key < n ? key : (n - 1);
                 const int sz = key < n ? 4 : 0;
                 if (c < kIdxDim / 4) sdsa_cp_async4_z(&sb[kk][sw128(kk, 4 * c)], idx + (size_t) ckey * cs + 4 * c, sz);
-                else sdsa_cp_async4_z(&sks[kk], idx + (size_t) ckey * cs + kIdxDim, sz);
+                else sdsa_cp_async4_z(&sks[kk], k_scales ? static_cast<const void*>(k_scales + ckey) : idx + (size_t) ckey * cs + kIdxDim, sz);
             }
         }
     }

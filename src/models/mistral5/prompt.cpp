@@ -511,16 +511,18 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     const size_t lt_need = dense_lt_bytes(rows_);
     if (lt_need > 0) {
         size_t free_now = 0, total_now = 0;
-        const bool have_mem = core::gpu_mem_info(&free_now, &total_now) == cudaSuccess;
-        if (!have_mem) (void) cudaGetLastError();
-        if (have_mem && free_now >= tier->free_floor() + lt_need + 64 * kMiB) {
+        if (core::gpu_mem_info(&free_now, &total_now) != cudaSuccess)
+            return abort_begin("cannot query free memory for dense scratch");
+        if (free_now >= tier->free_floor() + lt_need + 64 * kMiB) {
             bool ok = true;
             void* p = core::device_take(bufs_.owned, lt_need, ok);
-            if (ok && p) {
+            if (ok) {
                 lt_scratch_ = p;
                 lt_scratch_bytes_ = lt_need;
             } else {
-                (void) cudaGetLastError();
+                const cudaError_t e = cudaGetLastError();
+                if (e != cudaSuccess && e != cudaErrorMemoryAllocation)
+                    return abort_begin(std::string("cannot allocate dense scratch: ") + cudaGetErrorString(e));
             }
         }
         const size_t lt_aligned = (lt_need + 255) & ~size_t(255);

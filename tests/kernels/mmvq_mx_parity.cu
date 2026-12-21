@@ -803,21 +803,24 @@ void relu2_q8_1_case(int n_out, int n_in, uint32_t seed) {
     constexpr int kMax = 25;
     constexpr float cap = 16.0f;
     const Matrix m = make_matrix(46, n_out, n_in, seed);
+    const Matrix md = make_matrix(46, n_in, n_out, seed + 50);
     std::mt19937 rng(seed + 101);
     std::normal_distribution<float> nd(0.0f, 1.0f);
     std::vector<float> x((size_t) kMax * n_in);
     for (float& f : x) f = nd(rng);
-    uint8_t* d_w = dev(m.bytes);
+    uint8_t *d_w = dev(m.bytes), *d_wd = dev(md.bytes);
     float* d_x = dev(x);
     const size_t xq_row = basalt::kernels::native_q8_1_bytes(n_in, 1);
     const size_t yq_row = basalt::kernels::native_q8_1_bytes(n_out, 1);
     void *d_xq = nullptr, *d_yq = nullptr, *d_yq_ref = nullptr;
-    float *d_y = nullptr, *d_y1 = nullptr;
+    float *d_y = nullptr, *d_y1 = nullptr, *d_z = nullptr, *d_z_ref = nullptr;
     ck(cudaMalloc(&d_xq, xq_row * kMax), "malloc xq");
     ck(cudaMalloc(&d_yq, yq_row * kMax), "malloc yq");
     ck(cudaMalloc(&d_yq_ref, yq_row * kMax), "malloc yq_ref");
     ck(cudaMalloc(&d_y, sizeof(float) * (size_t) n_out * kMax), "malloc y");
     ck(cudaMalloc(&d_y1, sizeof(float) * (size_t) n_out), "malloc y1");
+    ck(cudaMalloc(&d_z, sizeof(float) * (size_t) n_in * kMax), "malloc z");
+    ck(cudaMalloc(&d_z_ref, sizeof(float) * (size_t) n_in * kMax), "malloc z_ref");
     cudaStream_t s;
     ck(cudaStreamCreate(&s), "stream");
     native_quantize_q8_1(d_x, d_xq, n_in, kMax, s);
@@ -827,7 +830,7 @@ void relu2_q8_1_case(int n_out, int n_in, uint32_t seed) {
         native_mxfp8_mmvq(d_w, (const uint8_t*) d_xq + c * xq_row, d_y1, n_in, n_out, 1, s);
         single[c] = host(d_y1, n_out);
     }
-    bool ct3_same = true, relu2_same = true, pdl_same = true;
+    bool ct3_same = true, relu2_same = true, pdl_direct_same = true, pdl_graph_same = true;
     for (int M : {1, 4, 8, 16, 17, 20, 24, 25}) {
         native_mxfp8_mmvq(d_w, d_xq, d_y, n_in, n_out, M, s);
         if (M >= 17) {
@@ -842,24 +845,56 @@ void relu2_q8_1_case(int n_out, int n_in, uint32_t seed) {
         const auto got = host((const uint8_t*) d_yq, yq_row * M);
         const auto ref = host((const uint8_t*) d_yq_ref, yq_row * M);
         relu2_same &= (got == ref);
-        if (M == 1 || M == 16 || M == 24) {
-            ck(cudaMemsetAsync(d_xq, 0, xq_row * M, s), "clear xq");
-            ck(cudaMemsetAsync(d_yq, 0, yq_row * M, s), "clear yq");
-            {
+        if (M == 1 || M == 4 || M == 16 || M == 24) {
+            const size_t zn = (size_t) n_in * M, zb = sizeof(float) * zn;
+            native_mxfp8_mmvq(d_wd, d_yq_ref, d_z_ref, n_out, n_in, M, s);
+            const auto zref = host(d_z_ref, zn);
+            auto poison = [&] {
+                ck(cudaMemsetAsync(d_xq, 0xA5, xq_row * M, s), "poison xq");
+                ck(cudaMemsetAsync(d_yq, 0xA5, yq_row * M, s), "poison yq");
+                ck(cudaMemsetAsync(d_z, 0xA5, zb, s), "poison z");
+            };
+            auto chain = [&] {
                 const basalt::kernels::PdlScope scope(true, true);
                 native_quantize_q8_1(d_x, d_xq, n_in, M, s);
                 native_mxfp8_mmvq_relu2_q8_1(d_w, d_xq, d_yq, n_in, n_out, M, cap, s);
+                native_mxfp8_mmvq(d_wd, d_yq, d_z, n_out, n_in, M, s);
+            };
+            poison();
+            chain();
+            ck(cudaStreamSynchronize(s), "pdl chain direct");
+            pdl_direct_same &= (host((const uint8_t*) d_yq, yq_row * M) == ref) &&
+                               (std::memcmp(host(d_z, zn).data(), zref.data(), zb) == 0);
+            cudaGraph_t g = nullptr;
+            cudaGraphExec_t ge = nullptr;
+            ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "pdl chain begin capture");
+            chain();
+            ck(cudaStreamEndCapture(s, &g), "pdl chain end capture");
+            ck(cudaGraphInstantiateWithFlags(&ge, g, 0), "pdl chain instantiate");
+            for (int rep = 0; rep < 2; ++rep) {
+                poison();
+                ck(cudaGraphLaunch(ge, s), "pdl chain graph launch");
+                ck(cudaStreamSynchronize(s), "pdl chain graph sync");
+                pdl_graph_same &= (host((const uint8_t*) d_yq, yq_row * M) == ref) &&
+                                  (std::memcmp(host(d_z, zn).data(), zref.data(), zb) == 0);
             }
-            ck(cudaStreamSynchronize(s), "pdl relu2");
-            pdl_same &= (host((const uint8_t*) d_yq, yq_row * M) == ref);
+            cudaGraphExecDestroy(ge);
+            cudaGraphDestroy(g);
         }
     }
     char what[160];
     std::snprintf(what, sizeof what, "MXFP8 [%d x %d] CT=3 (M=17,20,24,25) bitwise equal to T=1", n_out, n_in);
     check(ct3_same, what);
     std::snprintf(what, sizeof what, "MXFP8 relu2_q8_1 [%d x %d] (M=1..25) bitwise vs mmvq+relu2_q8_1", n_out, n_in);
-    check(relu2_same && pdl_same, what);
-    cudaFree(d_w); cudaFree(d_x); cudaFree(d_xq); cudaFree(d_yq); cudaFree(d_yq_ref); cudaFree(d_y); cudaFree(d_y1);
+    check(relu2_same, what);
+    std::snprintf(what, sizeof what, "MXFP8 PDL chain [%d x %d]->[%d x %d] (M=1,4,16,24) direct", n_out, n_in, n_in,
+                  n_out);
+    check(pdl_direct_same, what);
+    std::snprintf(what, sizeof what, "MXFP8 PDL chain [%d x %d]->[%d x %d] (M=1,4,16,24) graph replay", n_out, n_in,
+                  n_in, n_out);
+    check(pdl_graph_same, what);
+    cudaFree(d_w); cudaFree(d_wd); cudaFree(d_x); cudaFree(d_xq); cudaFree(d_yq); cudaFree(d_yq_ref);
+    cudaFree(d_y); cudaFree(d_y1); cudaFree(d_z); cudaFree(d_z_ref);
     cudaStreamDestroy(s);
 }
 

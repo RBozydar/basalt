@@ -77,7 +77,7 @@ void fill_mxfp4(uint8_t* dst, int64_t rows, int64_t cols, uint64_t seed) {
     }
 }
 
-// The MXFP4-weight product: experts of [256 x C] with uneven counts around both tile boundaries (0-row, 56-row
+// The MXFP4-weight product: experts of [256 x C] with uneven counts around tile boundaries (0-row, 56-row
 // warp_m=1 LiveMT=1 path, 96/97 block boundary, 191 just short of two full blocks and a tail past two blocks) gathered
 // from 91 tokens and scattered, against double precision over the stored activation codes and E2M1 codes; and a row
 // alone the same bits. The non-GATHER instantiation (ids = null, the down product's) runs the same pairs too.
@@ -117,18 +117,8 @@ int mxfp4_section(int C) {
     p.base = dw; p.stride = stride; p.w_rows = R; p.w_cols = C; p.n = n; p.act = da; p.act_rows = tokens;
     p.bounds = db; p.blk_off = dblk; p.blocks = mx::max_blocks_w4(pairs, n); p.ids = dids; p.dst_ids = ddst; p.dst = dout;
     p.ld_dst = R; p.w_mxfp4 = true;
-    auto compare_tiles = [&](const mx::Product& product, void* out, size_t bytes) {
-        std::vector<uint8_t> narrow(bytes), wide(bytes);
-        for (bool use_wide : {false, true}) {
-            ck(cudaMemset(out, use_wide ? 0xff : 0, bytes), "clear W4");
-            mx::run(product, nullptr, use_wide);
-            ck(cudaMemcpy((use_wide ? wide : narrow).data(), out, bytes, cudaMemcpyDeviceToHost), "W4 output");
-        }
-        if (narrow != wide) std::printf("W4 96 vs 192 differs (gather=%d relu2=%d)\n",
-                                       product.ids != nullptr, product.relu2_act != nullptr);
-        return narrow == wide;
-    };
-    bool tiles_ok = compare_tiles(p, dout, (size_t) pairs * R * 4);
+    ck(cudaMemset(dout, 0xff, (size_t) pairs * R * 4), "memset");
+    mx::run(p, nullptr);
     std::vector<uint8_t> ha(mx::act_bytes(tokens, C));
     std::vector<float> hout((size_t) pairs * R);
     ck(cudaMemcpy(ha.data(), da, ha.size(), cudaMemcpyDeviceToHost), "copy");
@@ -162,7 +152,7 @@ int mxfp4_section(int C) {
     mx::plan_blocks_w4(db, n, dblk, nullptr);
     p.blocks = mx::max_blocks_w4(1, n);
     ck(cudaMemset(dout, 0, (size_t) pairs * R * 4), "memset");
-    mx::run(p, nullptr, true);
+    mx::run(p, nullptr);
     std::vector<float> alone(R);
     ck(cudaMemcpy(alone.data(), dout + (size_t) hdst[hb[last]] * R, R * 4, cudaMemcpyDeviceToHost), "copy");
     const bool same = std::memcmp(alone.data(), hout.data() + (size_t) hdst[hb[last]] * R, R * 4) == 0;
@@ -185,7 +175,7 @@ int mxfp4_section(int C) {
     f.relu2_act = dh;
     f.relu2_rows = pairs;
     f.relu2_cap = cap;
-    tiles_ok &= compare_tiles(f, dh, mx::act_bytes(pairs, R));
+    mx::run(f, nullptr);
     std::vector<uint8_t> hh(mx::act_bytes(pairs, R));
     ck(cudaMemcpy(hh.data(), dh, hh.size(), cudaMemcpyDeviceToHost), "copy");
     const size_t hsoff = ((size_t) pairs * R + 15) & ~(size_t) 15;
@@ -235,8 +225,8 @@ int mxfp4_section(int C) {
     p.act_rows = pairs;
     p.ids = nullptr;
     p.blocks = mx::max_blocks_w4(pairs, n);
-    ck(cudaMemset(dout, 0, (size_t) pairs * R * 4), "memset");
-    tiles_ok &= compare_tiles(p, dout, (size_t) pairs * R * 4);
+    ck(cudaMemset(dout, 0xff, (size_t) pairs * R * 4), "memset");
+    mx::run(p, nullptr);
     std::vector<float> houtn((size_t) pairs * R);
     ck(cudaMemcpy(houtn.data(), dout, houtn.size() * 4, cudaMemcpyDeviceToHost), "copy");
     const size_t nsoff = ((size_t) pairs * C + 15) & ~(size_t) 15;
@@ -260,7 +250,7 @@ int mxfp4_section(int C) {
             }
     std::printf("moe_mxfp8 MXFP4 weights, non-GATHER: max_rel=%.3e\n", worst_n);
     for (void* q : {(void*) dw, (void*) dx, (void*) dout, da, (void*) db, (void*) dids, (void*) ddst, (void*) dblk, dh, da_n}) cudaFree(q);
-    return tiles_ok && worst < 2e-5 && worst_n < 2e-5 && same && relu2_ok ? 0 : 1;
+    return worst < 2e-5 && worst_n < 2e-5 && same && relu2_ok ? 0 : 1;
 }
 
 // The MXFP4 product at Mistral 5 Nano's shapes: 16,384 tokens x 10 experts over 512 experts, up [4096 x 768] and down
@@ -299,20 +289,16 @@ void mxfp4_bench() {
     u.relu2_act = dah; u.relu2_rows = pairs; u.relu2_cap = 2.0f;
     cudaEvent_t a, b; cudaEventCreate(&a); cudaEventCreate(&b);
     for (const mx::Product* pr : {&u, &d}) {
-        auto measure = [&](bool wide) {
-            mx::run(*pr, nullptr, wide);
-            ck(cudaEventRecord(a), "start W4");
-            for (int i = 0; i < 5; ++i) mx::run(*pr, nullptr, wide);
-            ck(cudaEventRecord(b), "stop W4");
-            ck(cudaEventSynchronize(b), "sync W4");
-            float ms;
-            ck(cudaEventElapsedTime(&ms, a, b), "time W4");
-            return ms / 5.0;
-        };
-        const double a1 = measure(false), b1 = measure(true), b2 = measure(true), a2 = measure(false);
-        const double t96 = (a1 + a2) / 2, t192 = (b1 + b2) / 2, ops = 2.0 * pairs * L * F;
-        std::printf("mxfp4 %-4s %d tok x 10 of 512: 96=%.1f us (%.1f TOP/s) 192=%.1f us (%.1f TOP/s) %.2fx\n",
-                    pr == &u ? "up" : "down", rows, t96 * 1e3, ops / (t96 * 1e9), t192 * 1e3, ops / (t192 * 1e9), t96 / t192);
+        mx::run(*pr, nullptr);
+        ck(cudaEventRecord(a), "start W4");
+        for (int i = 0; i < 10; ++i) mx::run(*pr, nullptr);
+        ck(cudaEventRecord(b), "stop W4");
+        ck(cudaEventSynchronize(b), "sync W4");
+        float ms;
+        ck(cudaEventElapsedTime(&ms, a, b), "time W4");
+        const double time = ms / 10.0, ops = 2.0 * pairs * L * F;
+        std::printf("mxfp4 %-4s %d tok x 10 of 512: %.1f us (%.1f TOP/s)\n",
+                    pr == &u ? "up" : "down", rows, time * 1e3, ops / (time * 1e9));
     }
     cudaEventDestroy(a);
     cudaEventDestroy(b);
@@ -351,9 +337,67 @@ double dot_mxfp8_row(const uint8_t* ac, const uint8_t* as, const block_mxfp8* wb
     return sum;
 }
 
+// Include both sides of each 512- or 1024-row strip boundary and the batch tail.
+std::vector<int> repeated_rows(int M) {
+    std::vector<int> rows{0};
+    for (int row : {511, 512, 1023, 1024})
+        if (row < M - 1) rows.push_back(row);
+    rows.push_back(M - 1);
+    return rows;
+}
+
+template <typename Read>
+bool check_dense_width(const DenseShape& shape, int M, std::vector<double>& first_row, Read read) {
+    if (first_row.empty()) {
+        first_row.resize(shape.N);
+        for (int n = 0; n < shape.N; ++n) first_row[n] = read(0, n);
+    }
+    double max_abs = 0.0, max_rel = 0.0;
+    for (int m : repeated_rows(M)) {
+        for (int n = 0; n < shape.N; ++n) {
+            const double ref = first_row[n], got = read(m, n);
+            const double diff = std::isfinite(ref) && std::isfinite(got) ? std::abs(got - ref) : INFINITY;
+            max_abs = std::max(max_abs, diff);
+            max_rel = std::max(max_rel, diff / (std::isfinite(ref) ? std::max(1.0, std::abs(ref)) : 1.0));
+        }
+    }
+    std::printf("dense_lt %s width M=%d vs M=512: max_abs=%.3e max_rel=%.3e\n", shape.name, M, max_abs, max_rel);
+    return shape.relu ? max_abs == 0.0 && max_rel == 0.0 : max_abs <= 2e-3 && max_rel <= 2e-5;
+}
+
+bool check_dense_graph(const mx::Product& p, const void* ref, const char* label) {
+    const bool relu = p.relu2_act != nullptr;
+    void* out = relu ? p.relu2_act : p.dst;
+    const size_t bytes = relu ? mx::act_bytes(p.relu2_rows, p.w_rows) : (size_t) p.act_rows * p.ld_dst * sizeof(float);
+    ck(cudaMemset(out, 0xff, bytes), "clear graph output");
+    ck(cudaDeviceSynchronize(), "sync graph setup");
+    cudaStream_t stream = nullptr;
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    ck(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create dense graph stream");
+    ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "begin dense graph");
+    mx::run(p, stream);
+    ck(cudaStreamEndCapture(stream, &graph), "end dense graph");
+    size_t nodes = 0;
+    ck(cudaGraphGetNodes(graph, nullptr, &nodes), "count dense graph nodes");
+    ck(cudaGraphInstantiate(&exec, graph, 0), "instantiate dense graph");
+    ck(cudaGraphLaunch(exec, stream), "replay dense graph");
+    ck(cudaStreamSynchronize(stream), "sync dense graph replay");
+    ck(cudaGetLastError(), "dense graph replay");
+    std::vector<uint8_t> got(bytes), want(bytes);
+    ck(cudaMemcpy(got.data(), out, bytes, cudaMemcpyDeviceToHost), "copy dense graph output");
+    ck(cudaMemcpy(want.data(), ref, bytes, cudaMemcpyDeviceToHost), "copy dense custom output");
+    ck(cudaGraphExecDestroy(exec), "destroy dense graph exec");
+    ck(cudaGraphDestroy(graph), "destroy dense graph");
+    ck(cudaStreamDestroy(stream), "destroy dense graph stream");
+    const bool same = got == want;
+    std::printf("dense_lt %s graph: nodes=%zu same=%d\n", label, nodes, same);
+    return nodes == 1 && same;
+}
+
 // Compare every byte with the fused product, plus independent double dots for sampled complete scale groups.
-bool check_relu2(const mx::Product& p, const void* ref, const block_mxfp8* w, const char* label,
-                 std::vector<uint8_t>& first_row) {
+bool check_relu2(const mx::Product& p, const void* ref, const block_mxfp8* w, const DenseShape& shape,
+                 std::vector<double>& first_row) {
     const int M = (int) p.act_rows, N = (int) p.w_rows, K = (int) p.w_cols;
     const size_t codes = (size_t) M * N;
     std::vector<uint8_t> got(mx::act_bytes(M, N)), fused(got.size()), act(mx::act_bytes(M, K));
@@ -374,7 +418,9 @@ bool check_relu2(const mx::Product& p, const void* ref, const block_mxfp8* w, co
     const double cap = p.relu2_cap;
     int cpu_codes = 0, cpu_scales = 0, far = 0;
     double cpu_abs = 0, cpu_rel = 0;
-    for (int m : {0, 1, 511, 512, M / 2 + 1, M - 2, M - 1}) {
+    std::vector<int> samples = repeated_rows(M);
+    samples.insert(samples.end(), {1, M / 2 + 1, M - 2});
+    for (int m : samples) {
         for (int n : {0, 128, N / 2, N - 32}) {
             double values[32], peak = 0;
             for (int k = 0; k < 32; ++k) {
@@ -399,23 +445,23 @@ bool check_relu2(const mx::Product& p, const void* ref, const block_mxfp8* w, co
             }
         }
     }
-    std::vector<uint8_t> row(got.begin(), got.begin() + N);
-    row.insert(row.end(), got.begin() + codes, got.begin() + codes + N / 32);
-    if (first_row.empty()) first_row = row;
-    const bool repeat = first_row == row && std::memcmp(got.data(), got.data() + codes - N, N) == 0 &&
-        std::memcmp(got.data() + codes, got.data() + got.size() - N / 32, N / 32) == 0;
+    const bool width_ok = check_dense_width(shape, M, first_row, [&](int m, int n) {
+        const size_t i = (size_t) m * N + n;
+        return e4m3_d(got[i]) * ue8m0_d(got[codes + i / 32]);
+    });
     std::printf("dense_lt %s relu2 M=%d: fused codes=%zu scales=%zu abs=%.3e rel=%.3e "
-                "CPU codes=%d scales=%d abs=%.3e rel=%.3e repeat=%d\n", label, M, code_diff, scale_diff,
-                max_abs, max_rel, cpu_codes, cpu_scales, cpu_abs, cpu_rel, repeat);
-    return repeat && code_diff == 0 && scale_diff == 0 && cpu_scales == 0 && far == 0 && cpu_codes <= 2;
+                "CPU codes=%d scales=%d abs=%.3e rel=%.3e\n", shape.name, M, code_diff, scale_diff,
+                max_abs, max_rel, cpu_codes, cpu_scales, cpu_abs, cpu_rel);
+    return width_ok && code_diff == 0 && scale_diff == 0 && cpu_scales == 0 && far == 0 && cpu_codes <= 2;
 }
 
-int dense_lt_case(const char* label, int N, int K, int M, int ld_dst, uint64_t seed, bool test_cache,
-                  std::vector<uint8_t>* first_row = nullptr) {
-    const bool relu = first_row != nullptr;
+int dense_lt_case(const DenseShape& shape, int M, int ld_dst, uint64_t seed, bool test_cache,
+                  std::vector<double>* first_row = nullptr) {
+    const auto [label, N, K, relu] = shape;
     const size_t w_bytes = (size_t) N * (size_t) (K / 128) * sizeof(block_mxfp8);
     const size_t a_bytes = mx::act_bytes(M, K);
-    const size_t lt_bytes = mx::dense_lt_scratch_bytes(relu ? 18432 : N, K, M);
+    const size_t lt_bytes = mx::dense_lt_scratch_bytes(N, K, M) +
+        (relu ? (size_t) std::min(M, 1024) * N * sizeof(float) : 0);
     std::vector<uint8_t> hw(w_bytes);
     fill_blocks(hw, seed);
     // Exercise reserved 0xFF UE8M0 scale sanitization in the unpack kernel.
@@ -428,11 +474,13 @@ int dense_lt_case(const char* label, int N, int K, int M, int ld_dst, uint64_t s
     for (float& v : hx) v = nd(rng);
 
     if (relu) {
-        std::copy_n(hx.begin(), K, hx.end() - K);
         std::fill_n(hx.begin() + K, K, 0.f);
-        for (int m = 2; m < M - 1; ++m)
+        for (int m = 2; m < M; ++m)
             for (int k = 0; k < K; ++k) hx[m * K + k] *= std::ldexp(1.f, -(m % 6));
     }
+    if (first_row)
+        for (int m : repeated_rows(M))
+            if (m != 0) std::copy_n(hx.begin(), K, hx.begin() + (size_t) m * K);
     uint8_t* dw = nullptr;
     float *dx = nullptr, *dout_ref = nullptr, *dout_lt = nullptr;
     void *da = nullptr, *d_lt = nullptr;
@@ -486,11 +534,17 @@ int dense_lt_case(const char* label, int N, int K, int M, int ld_dst, uint64_t s
         for (void* q : {(void*) dw, (void*) dx, da, (void*) dout_ref, (void*) dout_lt, d_lt, (void*) db, (void*) dblk})
             cudaFree(q);
     };
-    if (!used_lt || relu) {
-        if (!used_lt) std::printf("Lt unavailable for %s M=%d\n", label, M);
-        const bool ok = used_lt && check_relu2(p, dout_ref, wblk, label, *first_row);
+    if (!used_lt) {
+        std::printf("Lt unavailable for %s M=%d\n", label, M);
         cleanup();
-        return ok ? 0 : 1;
+        return 1;
+    }
+    const bool test_graph = first_row && M == 512;
+    if (relu) {
+        const bool parity_ok = check_relu2(p, dout_ref, wblk, shape, *first_row);
+        const bool graph_ok = !test_graph || check_dense_graph(p, dout_ref, label);
+        cleanup();
+        return parity_ok && graph_ok ? 0 : 1;
     }
 
     std::vector<float> href((size_t) M * ld_dst), hlt((size_t) M * ld_dst);
@@ -498,6 +552,9 @@ int dense_lt_case(const char* label, int N, int K, int M, int ld_dst, uint64_t s
     ck(cudaMemcpy(href.data(), dout_ref, href.size() * sizeof(float), cudaMemcpyDeviceToHost), "copy href");
     ck(cudaMemcpy(hlt.data(), dout_lt, hlt.size() * sizeof(float), cudaMemcpyDeviceToHost), "copy hlt");
     ck(cudaMemcpy(hax.data(), da, a_bytes, cudaMemcpyDeviceToHost), "copy hax");
+    const bool width_ok = !first_row || check_dense_width(shape, M, *first_row, [&](int m, int n) {
+        return hlt[(size_t) m * ld_dst + n];
+    });
 
     double max_abs = 0.0, max_rel = 0.0;
     int non_finite = 0;
@@ -556,25 +613,25 @@ int dense_lt_case(const char* label, int N, int K, int M, int ld_dst, uint64_t s
     const double tol = 5e-5 * std::max(1.0, (double) K / 1536.0);
     std::printf("dense_lt %-10s %5dx%-5d M=%-4d ld=%-5d: max_abs=%.3e max_rel=%.3e cpu_rel=%.3e%s\n", label, N, K, M,
                 ld_dst, max_abs, max_rel, cpu_rel, test_cache ? " (cache checked)" : "");
+    const bool graph_ok = !test_graph || check_dense_graph(p, dout_ref, label);
     cleanup();
-    return (non_finite == 0 && max_rel < tol && cpu_rel < tol && cache_rel < tol) ? 0 : 1;
+    return width_ok && graph_ok && non_finite == 0 && max_rel < tol && cpu_rel < tol && cache_rel < tol ? 0 : 1;
 }
 
 int dense_lt_parity_section() {
     uint64_t seed = 500;
     for (const DenseShape& s : kMistral5Dense) {
-        if (s.relu) {
-            std::vector<uint8_t> first_row;
-            for (int m : {1024, 2048})
-                if (dense_lt_case(s.name, s.N, s.K, m, s.N, seed, false, &first_row)) return 1;
-            ++seed;
-            continue;
+        const bool gdp_in = std::strcmp(s.name, "gdp_in") == 0;
+        if (s.relu || gdp_in || std::strcmp(s.name, "ffn_down") == 0) {
+            std::vector<double> first_row;
+            for (int m : {512, 1024, 2048})
+                if (dense_lt_case(s, m, s.N, seed, gdp_in && m == 1024, &first_row)) return 1;
+        } else if (dense_lt_case(s, 512, s.N, seed, std::strcmp(s.name, "gdp_out") == 0)) {
+            return 1;
         }
-        if (dense_lt_case(s.name, s.N, s.K, 512, s.N, seed++, std::strcmp(s.name, "gdp_out") == 0) != 0) return 1;
+        ++seed;
     }
-    if (dense_lt_case("gdp_in", 18432, 3072, 1024, 18432, 776, true)) return 1;
-    if (dense_lt_case("unaligned", 3072, 1536, 513, 3088, 777, false) != 0) return 1;
-    return 0;
+    return dense_lt_case({"unaligned", 3072, 1536}, 513, 3088, 777, false);
 }
 
 void dense_lt_bench() {

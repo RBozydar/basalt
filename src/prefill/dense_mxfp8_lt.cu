@@ -3,8 +3,9 @@
 // Unpacks block_mxfp8 weights (4 UE8M0 scales + 128 E4M3 codes = 132 B per 128 elements) into contiguous E4M3 codes
 // and 128x4 tiled UE8M0 block scales, swizzles row-major activation scales into the same 128x4 layout (activation
 // codes are already [M, K] row-major = [K, M] col-major with zero copy), and runs TN cuBLASLt FP32-accumulated
-// matmul on a caller-supplied transient scratch buffer. Falls back cleanly to the custom kernel when ineligible,
-// disabled, or unsupported by cuBLASLt.
+// matmul on a caller-supplied transient scratch buffer. Falls back to the custom kernel when ineligible or
+// unsupported by cuBLASLt.
+#include "basalt/log.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/prefill/mxfp8_scale.cuh"
 #include "basalt/platform/cublas_library.hpp"
@@ -21,12 +22,13 @@
 
 namespace basalt::prefill::mxfp8 {
 
-bool quantize_relu2_strip(const Product& p, const float* strip, int64_t first, int64_t rows, cudaStream_t stream);
+void quantize_relu2_strip(const Product& p, const float* strip, int64_t first, int64_t rows, cudaStream_t stream);
 
 namespace {
 
 constexpr int kBlockBytes = 132;                // sizeof(block_mxfp8): 4 UE8M0 + 128 E4M3
 constexpr int kMaxDevices = 64;
+constexpr size_t kMaxPlans = 64;
 constexpr size_t kLtWorkspaceBytes = 32ull << 20;
 
 size_t align256(size_t n) { return (n + 255u) & ~size_t(255u); }
@@ -135,44 +137,41 @@ UnpackCache g_unpack[kMaxDevices] = {};
 std::map<PlanKey, LtPlan> g_plans;
 std::map<ShapeKey, TunedAlgo> g_tuned;
 
-bool lt_env_disabled() {
-    static const bool off = [] {
-        const char* v = std::getenv("BASALT_MXFP8_NO_LT");
-        return v != nullptr && v[0] == '1' && v[1] == '\0';
-    }();
-    return off;
+void ck(cudaError_t e, const char* what) {
+    if (e == cudaSuccess) return;
+    basalt::log::error("basalt", "prefill mxfp8 Lt: %s: %s", what, cudaGetErrorString(e));
+    std::exit(1);
+}
+
+bool lt_supported(cublasStatus_t status, const char* what, bool checking_algo = false) {
+    if (status == CUBLAS_STATUS_SUCCESS) return true;
+    ck(cudaPeekAtLastError(), what);
+    // AlgoCheck also reports a descriptor mismatch as INVALID_VALUE.
+    if (status == CUBLAS_STATUS_NOT_SUPPORTED || status == CUBLAS_STATUS_ARCH_MISMATCH ||
+        (checking_algo && status == CUBLAS_STATUS_INVALID_VALUE)) return false;
+    basalt::log::error("basalt", "prefill mxfp8 Lt: %s: cuBLASLt status %d", what, (int) status);
+    std::exit(1);
 }
 
 void destroy_plan(LtPlan& p) {
-    if (p.op != nullptr) {
-        cublasLtMatmulDescDestroy(p.op);
-        p.op = nullptr;
-    }
-    if (p.a != nullptr) {
-        cublasLtMatrixLayoutDestroy(p.a);
-        p.a = nullptr;
-    }
-    if (p.b != nullptr) {
-        cublasLtMatrixLayoutDestroy(p.b);
-        p.b = nullptr;
-    }
-    if (p.c != nullptr) {
-        cublasLtMatrixLayoutDestroy(p.c);
-        p.c = nullptr;
-    }
+    if (p.op) lt_supported(cublasLtMatmulDescDestroy(p.op), "destroy matmul descriptor");
+    if (p.a) lt_supported(cublasLtMatrixLayoutDestroy(p.a), "destroy A layout");
+    if (p.b) lt_supported(cublasLtMatrixLayoutDestroy(p.b), "destroy B layout");
+    if (p.c) lt_supported(cublasLtMatrixLayoutDestroy(p.c), "destroy C layout");
+    p = {};
 }
 
 bool device_supports_lt_locked(int dev) {
-    if (g_cc_major[dev] == 0) {
-        int major = -1;
-        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
-            (void) cudaGetLastError();
-            g_cc_major[dev] = -1;
-        } else {
-            g_cc_major[dev] = major;
-        }
-    }
+    if (g_cc_major[dev] == 0)
+        ck(cudaDeviceGetAttribute(&g_cc_major[dev], cudaDevAttrComputeCapabilityMajor, dev), "compute capability");
     return g_cc_major[dev] >= 10;
+}
+
+bool set_scales(LtPlan& p, const void* a_sp, const void* b_sp) {
+    return lt_supported(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &a_sp, sizeof a_sp),
+                        "A scale pointer") &&
+           lt_supported(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &b_sp, sizeof b_sp),
+                        "B scale pointer");
 }
 
 struct Matmul {
@@ -185,41 +184,51 @@ struct Matmul {
 
     bool launch(const LtPlan& p, const cublasLtMatmulAlgo_t& algo) const {
         const float alpha = 1.f, beta = 0.f;
-        return cublasLtMatmul(handle, p.op, &alpha, weights, p.a, act, p.b, &beta, dst, p.c, dst, p.c,
-                              &algo, ws, ws_bytes, stream) == CUBLAS_STATUS_SUCCESS;
+        const auto status = cublasLtMatmul(handle, p.op, &alpha, weights, p.a, act, p.b, &beta, dst, p.c, dst, p.c,
+                                           &algo, ws, ws_bytes, stream);
+        return lt_supported(status, "matmul");
+    }
+
+    bool algo_fits(const LtPlan& p, const cublasLtMatmulAlgo_t& algo) const {
+        cublasLtMatmulHeuristicResult_t check{};
+        const auto status = cublasLtMatmulAlgoCheck(handle, p.op, p.a, p.b, p.c, p.c, &algo, &check);
+        return lt_supported(status, "algorithm check", true) &&
+               lt_supported(check.state, "algorithm check result", true) && check.workspaceSize <= ws_bytes;
     }
 };
 
 // Only the first uncaptured call times candidates. beta=0 lets each trial reuse the real output.
 bool select_algo(LtPlan& p, const Matmul& mm, const cublasLtMatmulHeuristicResult_t* rs, int got, bool tune) {
     cudaEvent_t start = nullptr, stop = nullptr;
-    if (tune && (cudaEventCreate(&start) != cudaSuccess || cudaEventCreate(&stop) != cudaSuccess)) {
-        (void) cudaGetLastError();
-        tune = false;
+    if (tune) {
+        ck(cudaEventCreate(&start), "create tuning start event");
+        ck(cudaEventCreate(&stop), "create tuning stop event");
     }
     float best = 0;
     int probed = 0;
     for (int i = 0; i < got; ++i) {
-        cublasLtMatmulHeuristicResult_t check{};
-        if (rs[i].state != CUBLAS_STATUS_SUCCESS || rs[i].workspaceSize > mm.ws_bytes ||
-            cublasLtMatmulAlgoCheck(mm.handle, p.op, p.a, p.b, p.c, p.c, &rs[i].algo, &check) != CUBLAS_STATUS_SUCCESS ||
-            check.state != CUBLAS_STATUS_SUCCESS || check.workspaceSize > mm.ws_bytes)
+        if (!lt_supported(rs[i].state, "heuristic result", true) || rs[i].workspaceSize > mm.ws_bytes ||
+            !mm.algo_fits(p, rs[i].algo))
             continue;
-        // A parallel K reduction changes rounding before the MXFP8 quantizer.
+        // Reject parallel K reductions, including negative split counts used by internal algorithms.
         int32_t splits = 0;
+        uint32_t reduction = CUBLASLT_REDUCTION_SCHEME_NONE;
         size_t written = 0;
-        if (cublasLtMatmulAlgoConfigGetAttribute(&rs[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM,
-                                                 &splits, sizeof splits, &written) != CUBLAS_STATUS_SUCCESS ||
-            splits > 1) continue;
+        if (!lt_supported(cublasLtMatmulAlgoConfigGetAttribute(&rs[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM,
+                                                               &splits, sizeof splits, &written), "split-K query") ||
+            splits < 0 || splits > 1 ||
+            !lt_supported(cublasLtMatmulAlgoConfigGetAttribute(&rs[i].algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME,
+                                                               &reduction, sizeof reduction, &written), "reduction query") ||
+            reduction != CUBLASLT_REDUCTION_SCHEME_NONE) continue;
         if (tune) {
             float ms = 0;
-            if (!mm.launch(p, rs[i].algo) || cudaEventRecord(start, mm.stream) != cudaSuccess ||
-                !mm.launch(p, rs[i].algo) ||
-                cudaEventRecord(stop, mm.stream) != cudaSuccess || cudaEventSynchronize(stop) != cudaSuccess ||
-                cudaEventElapsedTime(&ms, start, stop) != cudaSuccess) {
-                (void) cudaGetLastError();
-                continue;
-            }
+            if (!mm.launch(p, rs[i].algo)) continue;
+            ck(cudaEventRecord(start, mm.stream), "record tuning start event");
+            const bool launched = mm.launch(p, rs[i].algo);
+            ck(cudaEventRecord(stop, mm.stream), "record tuning stop event");
+            ck(cudaEventSynchronize(stop), "synchronize tuning stop event");
+            if (!launched) continue;
+            ck(cudaEventElapsedTime(&ms, start, stop), "time tuning events");
             ++probed;
             if (p.heuristic >= 0 && ms >= best) {
                 if (probed >= 6) break;
@@ -231,72 +240,74 @@ bool select_algo(LtPlan& p, const Matmul& mm, const cublasLtMatmulHeuristicResul
         p.heuristic = i;
         if (!tune || probed >= 6) break;
     }
-    if (stop) cudaEventDestroy(stop);
-    if (start) cudaEventDestroy(start);
+    if (stop) ck(cudaEventDestroy(stop), "destroy tuning stop event");
+    if (start) ck(cudaEventDestroy(start), "destroy tuning start event");
     return p.heuristic >= 0;
 }
 
 LtPlan& get_plan_locked(const Matmul& mm, int dev, int64_t N, int64_t K, int64_t M, int64_t ld_dst,
                         const void* a_sp, const void* b_sp) {
-    LtPlan& plan = g_plans[PlanKey{dev, N, K, M, ld_dst, mm.ws_bytes}];
-    if (plan.tried) return plan;
-    plan.tried = true;
+    const PlanKey key{dev, N, K, M, ld_dst, mm.ws_bytes};
+    auto it = g_plans.find(key);
+    if (it == g_plans.end()) {
+        if (g_plans.size() >= kMaxPlans) {
+            for (auto& entry : g_plans) destroy_plan(entry.second);
+            g_plans.clear();
+        }
+        it = g_plans.try_emplace(key).first;
+    }
+    LtPlan& plan = it->second;
+    if (plan.ok || plan.tried) return plan;
 
     const cublasOperation_t ta = CUBLAS_OP_T;
     const cublasOperation_t tb = CUBLAS_OP_N;
     const int32_t smode = (int32_t) CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
-    bool ok =
-        cublasLtMatmulDescCreate(&plan.op, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS &&
-        cublasLtMatmulDescSetAttribute(plan.op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof ta) == CUBLAS_STATUS_SUCCESS &&
-        cublasLtMatmulDescSetAttribute(plan.op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof tb) == CUBLAS_STATUS_SUCCESS &&
-        cublasLtMatmulDescSetAttribute(plan.op, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &smode, sizeof smode) ==
-            CUBLAS_STATUS_SUCCESS &&
-        cublasLtMatmulDescSetAttribute(plan.op, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &smode, sizeof smode) ==
-            CUBLAS_STATUS_SUCCESS &&
-        cublasLtMatmulDescSetAttribute(plan.op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &a_sp, sizeof a_sp) ==
-            CUBLAS_STATUS_SUCCESS &&
-        cublasLtMatmulDescSetAttribute(plan.op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &b_sp, sizeof b_sp) ==
-            CUBLAS_STATUS_SUCCESS &&
-        cublasLtMatrixLayoutCreate(&plan.a, CUDA_R_8F_E4M3, (uint64_t) K, (uint64_t) N, K) == CUBLAS_STATUS_SUCCESS &&
-        cublasLtMatrixLayoutCreate(&plan.b, CUDA_R_8F_E4M3, (uint64_t) K, (uint64_t) M, K) == CUBLAS_STATUS_SUCCESS &&
-        cublasLtMatrixLayoutCreate(&plan.c, CUDA_R_32F, (uint64_t) N, (uint64_t) M, ld_dst) == CUBLAS_STATUS_SUCCESS;
+    const bool ok =
+        lt_supported(cublasLtMatmulDescCreate(&plan.op, CUBLAS_COMPUTE_32F, CUDA_R_32F), "matmul descriptor") &&
+        lt_supported(cublasLtMatmulDescSetAttribute(plan.op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof ta), "transpose A") &&
+        lt_supported(cublasLtMatmulDescSetAttribute(plan.op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof tb), "transpose B") &&
+        lt_supported(cublasLtMatmulDescSetAttribute(plan.op, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &smode, sizeof smode),
+                     "A scale mode") &&
+        lt_supported(cublasLtMatmulDescSetAttribute(plan.op, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &smode, sizeof smode),
+                     "B scale mode") &&
+        set_scales(plan, a_sp, b_sp) &&
+        lt_supported(cublasLtMatrixLayoutCreate(&plan.a, CUDA_R_8F_E4M3, (uint64_t) K, (uint64_t) N, K), "A layout") &&
+        lt_supported(cublasLtMatrixLayoutCreate(&plan.b, CUDA_R_8F_E4M3, (uint64_t) K, (uint64_t) M, K), "B layout") &&
+        lt_supported(cublasLtMatrixLayoutCreate(&plan.c, CUDA_R_32F, (uint64_t) N, (uint64_t) M, ld_dst), "C layout");
+    if (!ok) {
+        destroy_plan(plan);
+        return plan;
+    }
 
-    if (ok) {
-        const auto it = g_tuned.find(ShapeKey{dev, N, K});
-        if (it != g_tuned.end()) {
-            cublasLtMatmulHeuristicResult_t check{};
-            if (cublasLtMatmulAlgoCheck(mm.handle, plan.op, plan.a, plan.b, plan.c, plan.c, &it->second.algo, &check) ==
-                    CUBLAS_STATUS_SUCCESS &&
-                check.state == CUBLAS_STATUS_SUCCESS && check.workspaceSize <= mm.ws_bytes) {
-                plan.algo = it->second.algo;
-                plan.heuristic = it->second.heuristic;
-                plan.ok = true;
-                return plan;
-            }
-        }
+    const ShapeKey shape{dev, N, K};
+    const auto tuned = g_tuned.find(shape);
+    if (tuned != g_tuned.end() && mm.algo_fits(plan, tuned->second.algo)) {
+        plan.algo = tuned->second.algo;
+        plan.heuristic = tuned->second.heuristic;
+        plan.ok = true;
+        return plan;
     }
 
     cublasLtMatmulPreference_t pref = nullptr;
     const size_t ws_max = mm.ws_bytes;
-    ok = ok && cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS &&
-         cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_max, sizeof ws_max) ==
-             CUBLAS_STATUS_SUCCESS;
+    const bool have_pref = lt_supported(cublasLtMatmulPreferenceCreate(&pref), "matmul preference") &&
+        lt_supported(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_max,
+                                                          sizeof ws_max), "workspace preference");
 
     cublasLtMatmulHeuristicResult_t rs[16]{};
     int got = 0;
-    if (ok) {
-        ok = cublasLtMatmulAlgoGetHeuristic(mm.handle, plan.op, plan.a, plan.b, plan.c, plan.c, pref, 16, rs, &got) ==
-             CUBLAS_STATUS_SUCCESS;
-    }
-    if (pref != nullptr) cublasLtMatmulPreferenceDestroy(pref);
+    if (have_pref &&
+        !lt_supported(cublasLtMatmulAlgoGetHeuristic(mm.handle, plan.op, plan.a, plan.b, plan.c, plan.c, pref, 16, rs, &got),
+                      "matmul heuristics")) got = 0;
+    if (pref != nullptr) lt_supported(cublasLtMatmulPreferenceDestroy(pref), "destroy matmul preference");
 
-    if (!ok || !select_algo(plan, mm, rs, got, M >= 1024)) {
+    if (got == 0 || !select_algo(plan, mm, rs, got, M >= 1024)) {
+        ck(cudaPeekAtLastError(), "select algorithm");
         destroy_plan(plan);
-        (void) cudaGetLastError();
-        plan.ok = false;
+        plan.tried = have_pref && got == 0;
         return plan;
     }
-    if (M >= 1024) g_tuned[ShapeKey{dev, N, K}] = TunedAlgo{plan.algo, plan.heuristic};
+    if (M >= 1024) g_tuned[shape] = TunedAlgo{plan.algo, plan.heuristic};
     plan.ok = true;
     return plan;
 }
@@ -334,8 +345,6 @@ bool try_run_dense_lt(const Product& p, void* stream, int* heuristic) {
                 (reinterpret_cast<uintptr_t>(p.relu2_act) & 3u) != 0u)
              : (!p.dst || p.ld_dst < p.w_rows || (p.ld_dst % 4) != 0))
         return false;
-    if (lt_env_disabled())
-        return false;
 
     const uint8_t* w_ptr = p.base + p.w_off;
     if ((reinterpret_cast<uintptr_t>(w_ptr) & 3u) != 0u ||
@@ -347,17 +356,12 @@ bool try_run_dense_lt(const Product& p, void* stream, int* heuristic) {
     // Capture only the custom kernel. It neither synchronizes nor relies on a host-side unpack cache at replay.
     cudaStream_t cu_st = static_cast<cudaStream_t>(stream);
     cudaStreamCaptureStatus capture{};
-    if (cudaStreamIsCapturing(cu_st, &capture) != cudaSuccess) {
-        (void) cudaGetLastError();
-        return false;
-    }
+    ck(cudaStreamIsCapturing(cu_st, &capture), "query stream capture");
     if (capture != cudaStreamCaptureStatusNone) return false;
 
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxDevices) {
-        (void) cudaGetLastError();
-        return false;
-    }
+    ck(cudaGetDevice(&dev), "get device");
+    if (dev < 0 || dev >= kMaxDevices) return false;
 
     if (!basalt::platform::cublas_library().loaded)
         return false;
@@ -395,12 +399,9 @@ bool try_run_dense_lt(const Product& p, void* stream, int* heuristic) {
     std::lock_guard<std::mutex> lk(g_lt_mu);
     if (!device_supports_lt_locked(dev))
         return false;
-    if (g_lt_handle[dev] == nullptr) {
-        if (cublasLtCreate(&g_lt_handle[dev]) != CUBLAS_STATUS_SUCCESS) {
-            g_lt_handle[dev] = nullptr;
-            (void) cudaGetLastError();
-            return false;
-        }
+    if (g_lt_handle[dev] == nullptr && !lt_supported(cublasLtCreate(&g_lt_handle[dev]), "create handle")) {
+        g_lt_handle[dev] = nullptr;
+        return false;
     }
 
     cublasLtHandle_t handle = g_lt_handle[dev];
@@ -410,20 +411,14 @@ bool try_run_dense_lt(const Product& p, void* stream, int* heuristic) {
     if (!w_hit) {
         const dim3 wgrid((unsigned) (n_pad >> 7), (unsigned) (K >> 7));
         unpack_w_mxfp8_lt_kernel<<<wgrid, 256, 0, cu_st>>>(w_ptr, N, K, w_codes, w_scales);
-        if (cudaGetLastError() != cudaSuccess) {
-            uc = {};
-            return false;
-        }
+        ck(cudaGetLastError(), "unpack weights");
     }
 
     const auto* a_codes = static_cast<const uint8_t*>(p.act);
     const uint8_t* a_scales = a_codes + scale_off(M, K);
     const dim3 agrid((unsigned) (m_pad >> 7), (unsigned) (K >> 7));
     swizzle_a_scales_lt_kernel<<<agrid, 128, 0, cu_st>>>(a_scales, M, K, a_scales_tiled);
-    if (cudaGetLastError() != cudaSuccess) {
-        uc = {};
-        return false;
-    }
+    ck(cudaGetLastError(), "swizzle scales");
 
     const void* a_sp = w_scales;
     for (int64_t first = 0; first < M; first += strip) {
@@ -431,22 +426,18 @@ bool try_run_dense_lt(const Product& p, void* stream, int* heuristic) {
         const void* b_sp = a_scales_tiled + first * (K >> 5);
         Matmul mm{handle, w_codes, a_codes + first * K, dst, lt_ws, ws, cu_st};
         LtPlan& plan = get_plan_locked(mm, dev, N, K, rows, relu ? N : p.ld_dst, a_sp, b_sp);
-        if (!plan.ok ||
-            cublasLtMatmulDescSetAttribute(plan.op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &a_sp, sizeof a_sp) !=
-                CUBLAS_STATUS_SUCCESS ||
-            cublasLtMatmulDescSetAttribute(plan.op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &b_sp, sizeof b_sp) !=
-                CUBLAS_STATUS_SUCCESS || !mm.launch(plan, plan.algo)) {
-            plan.ok = false;
-            destroy_plan(plan);
+        if (!plan.ok) {
             uc = {};
-            (void) cudaGetLastError();
+            return false;
+        }
+        if (!set_scales(plan, a_sp, b_sp) || !mm.launch(plan, plan.algo)) {
+            destroy_plan(plan);
+            g_tuned.erase(ShapeKey{dev, N, K});
+            uc = {};
             return false;
         }
         if (first == 0 && heuristic) *heuristic = plan.heuristic;
-        if (relu && !quantize_relu2_strip(p, dst, first, rows, cu_st)) {
-            uc = {};
-            return false;
-        }
+        if (relu) quantize_relu2_strip(p, dst, first, rows, cu_st);
     }
 
     uc = {p.lt_scratch, w_ptr, N, K, stream};

@@ -95,7 +95,5 @@ void invalidate_dense_lt_cache(const void* lt_scratch = nullptr);
 bool try_run_dense_lt(const Product& p, void* stream, int* heuristic = nullptr);
 
 void run(const Product& p, void* stream);
-/// Force one W4 tile size for same-process parity and timing with the same 96-row plan.
-void run(const Product& p, void* stream, bool wide_w4);
 
 }  // namespace basalt::prefill::mxfp8
