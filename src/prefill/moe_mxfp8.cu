@@ -270,7 +270,8 @@ __device__ __forceinline__ void load_w4_words(const uint32_t* w_base, uint32_t& 
 template <int KS, int R, int LiveMT, int Stride>
 __device__ __forceinline__ void mma_w4_r(float (*acc)[4][4], const unsigned (&af)[LiveMT][4],
                                          const unsigned (&sfa)[LiveMT], const unsigned (&sfb)[4],
-                                         const uint32_t* w_base, uint32_t& cur_w0, uint32_t& cur_w1) {
+                                         const unsigned (&sfb_mask)[4], const uint32_t* w_base, uint32_t& cur_w0,
+                                         uint32_t& cur_w1) {
     uint32_t nxt_w0 = 0, nxt_w1 = 0;
     if constexpr (R + 1 < 4) {
         load_w4_words<KS, R + 1, Stride>(w_base, nxt_w0, nxt_w1);
@@ -279,8 +280,9 @@ __device__ __forceinline__ void mma_w4_r(float (*acc)[4][4], const unsigned (&af
     }
     constexpr int kOff = (KS * kB4Block + 1) & 3;
     const uint32_t x = kOff ? __funnelshift_r(cur_w0, cur_w1, 8 * kOff) : cur_w0;
-    const unsigned b0 = (x << 2) & 0x3C3C3C3Cu;
-    const unsigned b1 = (x >> 2) & 0x3C3C3C3Cu;
+    const unsigned mask = __shfl_sync(0xffffffffu, sfb_mask[R], (int) ((threadIdx.x & 28u) | (unsigned) KS));
+    const unsigned b0 = (x << 2) & mask;
+    const unsigned b1 = (x >> 2) & mask;
 #pragma unroll
     for (int mt = 0; mt < LiveMT; ++mt)
         mma_mxfp8<KS, true>(acc[mt][R], af[mt], b0, b1, sfa[mt], sfb[R]);
@@ -456,11 +458,12 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
 
             const int pad = (int) ((b_base_mod16_w4 + (unsigned) (kt << 2)) & 15u);
             const uint8_t* bs_scale = bs + bs_scale_off0 + pad;
-            unsigned sfb[4];
+            unsigned sfb[4], sfb_mask[4];
 #pragma unroll
             for (int r = 0; r < 4; ++r) {
                 const unsigned v = bs_scale[r * (8 * Stride)];
                 sfb[r] = v == 255u ? 0u : v;
+                sfb_mask[r] = v == 255u ? 0u : 0x3C3C3C3Cu;
             }
 
             const uint32_t* w_base = reinterpret_cast<const uint32_t*>(bs + bs_data_off0 + pad);
@@ -474,10 +477,10 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
 #pragma unroll
                 for (int mt = 0; mt < LiveMT; ++mt)
                     ldsm4(af[mt][0], af[mt][1], af[mt][2], af[mt][3], as_ks + (unsigned) (mt * 16 * kBK));
-                mma_w4_r<KS, 0, LiveMT, Stride>(acc, af, sfa, sfb, w_base, cur_w0, cur_w1);
-                mma_w4_r<KS, 1, LiveMT, Stride>(acc, af, sfa, sfb, w_base, cur_w0, cur_w1);
-                mma_w4_r<KS, 2, LiveMT, Stride>(acc, af, sfa, sfb, w_base, cur_w0, cur_w1);
-                mma_w4_r<KS, 3, LiveMT, Stride>(acc, af, sfa, sfb, w_base, cur_w0, cur_w1);
+                mma_w4_r<KS, 0, LiveMT, Stride>(acc, af, sfa, sfb, sfb_mask, w_base, cur_w0, cur_w1);
+                mma_w4_r<KS, 1, LiveMT, Stride>(acc, af, sfa, sfb, sfb_mask, w_base, cur_w0, cur_w1);
+                mma_w4_r<KS, 2, LiveMT, Stride>(acc, af, sfa, sfb, sfb_mask, w_base, cur_w0, cur_w1);
+                mma_w4_r<KS, 3, LiveMT, Stride>(acc, af, sfa, sfb, sfb_mask, w_base, cur_w0, cur_w1);
             };
             step_w4.template operator()<0>();
             step_w4.template operator()<1>();
