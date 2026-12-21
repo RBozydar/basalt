@@ -739,12 +739,42 @@ void test_attend_and_q8_parity(cudaStream_t st) {
                 max_abs_rows = std::max(max_abs_rows, std::fabs(got_r - ref));
             }
         }
+        std::printf("ATTNHASH fmt=%d attend=%016llx rows=%016llx\n", (int) fmt,
+                    (unsigned long long) fnv64(h16.data(), h16.size()),
+                    (unsigned long long) fnv64(hrows.data(), hrows.size()));
         std::printf("sdsa_attend fp64 parity (fmt=%d, nk=2048): max_abs=%.3e max_rel=%.3e rows_max_abs=%.3e\n", (int) fmt,
                     max_abs, max_rel, max_abs_rows);
         expect(max_abs < 5e-3 && max_rel < 1e-2 && max_abs_rows < 5e-3, "sdsa_attend vs fp64 reference");
 
-        // Verify FP16 MMA scaling prevents overflow on huge Q (> 65504) and underflow on tiny V (< 1e-4).
+        // Verify BF16 MMA rounding parity (1 + 3/1024 rounds to 1 in BF16 but stays exact in FP16) and finite range on
+        // extreme Q (> 65504) and tiny V (< 1e-4).
         if (fmt != KvFmt::Bf16) {
+            {
+                std::vector<float> k_bf(2 * kSdsaHeadDim, 0.f), v_bf(2 * kSdsaHeadDim, 0.f);
+                std::vector<float> q_bf((size_t) kHeads * kSdsaHeadDim, 0.f);
+                for (int d = 0; d < kSdsaHeadDim; ++d) {
+                    k_bf[d] = d < 128 ? 4.f : -4.f;
+                    v_bf[d] = 1.f;
+                    v_bf[kSdsaHeadDim + d] = -1.f;
+                    q_bf[d] = d < 128 ? (1.f + 3.f / 1024.f) : 1.f;
+                }
+                SdsaCache c_bf{};
+                c_bf.fmt = fmt;
+                c_bf.kv = zeros<uint8_t>(2 * kv_row_bytes(fmt));
+                float *d_kb = dev(k_bf), *d_vb = dev(v_bf), *d_qb = dev(q_bf), *d_ob = zeros<float>((size_t) kHeads * kSdsaHeadDim);
+                int32_t *d_kp = dev(std::vector<int32_t>{0, 1}), *d_qp = dev(std::vector<int32_t>{1});
+                kv_store(d_kb, d_vb, kSdsaHeadDim, d_kp, 2, c_bf, st);
+                sdsa_attend(d_qb, (int64_t) kHeads * kSdsaHeadDim, d_qp, d_sel, 1, kHeads, kTop, scale, c_bf, 2, d_scr, d_ob, st);
+                ck(cudaStreamSynchronize(st), "attend bf16 rounding parity");
+                const auto h_ob = host(d_ob, kSdsaHeadDim);
+                float max_bf_err = 0.f;
+                for (float v : h_ob) max_bf_err = std::max(max_bf_err, std::fabs(v));
+                std::snprintf(rmsg, sizeof(rmsg), "sdsa_attend BF16 MMA rounding parity (fmt=%d, max_err=%.2e)", (int) fmt,
+                              max_bf_err);
+                expect(max_bf_err < 1e-4f, rmsg);
+                for (void* p : {(void*) c_bf.kv, (void*) d_kb, (void*) d_vb, (void*) d_qb, (void*) d_kp, (void*) d_qp, (void*) d_ob})
+                    cudaFree(p);
+            }
             constexpr int64_t kExtKeys = 128;
             auto k_ext = rnd((size_t) kExtKeys * kSdsaHeadDim, -1e-4f, 1e-4f, 351);
             auto v_ext = rnd((size_t) kExtKeys * kSdsaHeadDim, -1e-4f, 1e-4f, 352);
@@ -803,9 +833,9 @@ void test_attend_and_q8_parity(cudaStream_t st) {
                     ext_max_rel = std::max(ext_max_rel, std::fabs((double) gv - acc[d] / sum) / (nmax + 1e-12));
                 }
             }
-            std::snprintf(rmsg, sizeof(rmsg), "sdsa_attend extreme Q/V FP16 scaling (fmt=%d, max_rel=%.2e)", (int) fmt,
+            std::snprintf(rmsg, sizeof(rmsg), "sdsa_attend extreme Q/V range (fmt=%d, max_rel=%.2e)", (int) fmt,
                           ext_max_rel);
-            expect(ext_finite && ext_max_rel < 1e-2, rmsg);
+            expect(ext_finite && ext_max_rel < 2e-2, rmsg);
             for (void* p : {(void*) c_ext.kv, (void*) d_ke, (void*) d_ve, (void*) d_qe, (void*) d_ep, (void*) d_eqp,
                             (void*) d_oe})
                 cudaFree(p);

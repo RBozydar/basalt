@@ -161,6 +161,7 @@ private:
     bool sdsa(const std::string& b, core::LoadPlan& reads, int file, SdsaWeights& w, std::string& err);
     bool moe(const std::string& b, int layer, core::LoadPlan& reads, int file, MoeWeights& w, std::string& err);
     void* device_buf(uint64_t bytes);
+    void free_vhead();
     bool draft_vocab(std::string& err);
     bool open_tier(const model::LoadRequest& req, const Sizing& sizing, core::LoadPlan& reads, std::string& err);
 
@@ -178,8 +179,8 @@ private:
     Mx8 dhead_;
     int32_t* dmap_ = nullptr;
     uint8_t* head_screen_ = nullptr;   // the draft head's 2-bit copy (mx_screen)
-    void* head_vproxy_ = nullptr;      // the verify head's 2-bit copy (mx_vhead)
-    void* vhead_ws_ = nullptr;         // mx_vhead's scratch (zeroed on attach, self-zeroed per call)
+    void* head_vproxy_ = nullptr;      // separately owned cudaMalloc: the verify head's 2-bit copy (mx_vhead)
+    void* vhead_ws_ = nullptr;         // separately owned cudaMalloc: mx_vhead's scratch
     spec::DraftCtx dctx_;              // the subset head's spare rows: after its dbase_ own
     int64_t dbase_ = 0;
     int32_t* dctx_ids_ = nullptr;      // the spare rows' tokens, staged for their gather

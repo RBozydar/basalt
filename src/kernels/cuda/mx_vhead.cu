@@ -637,6 +637,28 @@ std::mutex& vhead_mutex() {
 }
 
 template <int N_IN>
+int ensure_vhead_ready(int dev) {
+    static int sms[64] = {};
+    static std::atomic<bool> ready[64];
+    if (!ready[dev].load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lk(vhead_mutex());
+        if (!ready[dev].load(std::memory_order_relaxed)) {
+            cudaDeviceGetAttribute(&sms[dev], cudaDevAttrMultiProcessorCount, dev);
+            const cudaError_t we = cudaFuncSetAttribute(
+                mx_vscore_wide_kernel<N_IN>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                (int) vscore_wide_smem<N_IN>(kMxVheadMaxCols));
+            if (we != cudaSuccess) {
+                basalt::log::error("basalt", "mx_vhead: shared-memory opt-in failed: %s", cudaGetErrorString(we));
+                std::abort();
+            }
+            if (sms[dev] <= 0) sms[dev] = 1;
+            ready[dev].store(true, std::memory_order_release);
+        }
+    }
+    return sms[dev];
+}
+
+template <int N_IN>
 int vscore_grid(int n_out) {
     static std::atomic<int> grid_max[64];
     const int dev = cur_device();
@@ -647,6 +669,26 @@ int vscore_grid(int n_out) {
         cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, mx_vscore_kernel<N_IN, 8>, v_warps(N_IN) * WARP, 0);
         gm = (sms > 0 ? sms : 1) * (per_sm > 0 ? per_sm : 1);
         grid_max[dev].store(gm, std::memory_order_release);
+    }
+    const int tiles = n_out / 16;
+    return tiles < gm ? tiles : gm;
+}
+
+template <int N_IN>
+int vscore_wide_grid(int n_out, size_t dyn_smem) {
+    constexpr int kMaxSlabs = (kMxVheadMaxCols + 7) / 8;
+    constexpr size_t kSlabBytes = (size_t) v_xblk(N_IN) * 4 * sizeof(uint2);
+    static std::atomic<int> grid_max[64][kMaxSlabs + 1];
+    const int dev = cur_device();
+    const bool cacheable = dyn_smem % kSlabBytes == 0 && dyn_smem / kSlabBytes <= (size_t) kMaxSlabs;
+    const size_t slot = cacheable ? dyn_smem / kSlabBytes : 0;
+    int gm = cacheable ? grid_max[dev][slot].load(std::memory_order_acquire) : 0;
+    if (gm == 0) {
+        const int sms = ensure_vhead_ready<N_IN>(dev);
+        int bps = 0;
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bps, mx_vscore_wide_kernel<N_IN>, v_warps(N_IN) * WARP, dyn_smem);
+        gm = sms * (bps > 0 ? bps : 1);
+        if (cacheable) grid_max[dev][slot].store(gm, std::memory_order_release);
     }
     const int tiles = n_out / 16;
     return tiles < gm ? tiles : gm;
@@ -665,34 +707,18 @@ void vscore_launch(const void* proxy, const void* x, float* y, int n_out, VScrat
 template <int N_IN>
 void vscore_wide_launch(const void* proxy, const void* x, float* y, int n_out, int ncols, VScratch* vs,
                         const int* col_from, cudaStream_t s) {
-    const unsigned grid = (unsigned) vscore_grid<N_IN>(n_out);
+    const size_t dyn_smem = vscore_wide_smem<N_IN>(ncols);
+    const unsigned grid = (unsigned) vscore_wide_grid<N_IN>(n_out, dyn_smem);
     const uint4* wq = (const uint4*) proxy;
     const uint4* sc = (const uint4*) ((const char*) proxy + vlevels_bytes(N_IN, n_out));
-    launch_pdl(mx_vscore_wide_kernel<N_IN>, dim3(grid), dim3(v_warps(N_IN) * WARP), vscore_wide_smem<N_IN>(ncols), s, wq,
+    launch_pdl(mx_vscore_wide_kernel<N_IN>, dim3(grid), dim3(v_warps(N_IN) * WARP), dyn_smem, s, wq,
                sc, (const Q81Block*) x, y, n_out, ncols, vs, col_from);
 }
 
 template <int N_IN>
 void vhead_dispatch(const void* proxy, const void* weights, const void* x_q8_1, float* y, int n_out, int ncols,
                     VScratch* vs, const int* col_from, cudaStream_t s) {
-    static int sms[64] = {};
-    static std::atomic<bool> ready[64];
-    const int dev = cur_device();
-    if (!ready[dev].load(std::memory_order_acquire)) {
-        std::lock_guard<std::mutex> lk(vhead_mutex());
-        if (!ready[dev].load(std::memory_order_relaxed)) {
-            cudaDeviceGetAttribute(&sms[dev], cudaDevAttrMultiProcessorCount, dev);
-            const cudaError_t we = cudaFuncSetAttribute(
-                mx_vscore_wide_kernel<N_IN>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                (int) vscore_wide_smem<N_IN>(kMxVheadMaxCols));
-            if (we != cudaSuccess) {
-                basalt::log::error("basalt", "mx_vhead: shared-memory opt-in failed: %s", cudaGetErrorString(we));
-                std::abort();
-            }
-            if (sms[dev] <= 0) sms[dev] = 1;
-            ready[dev].store(true, std::memory_order_release);
-        }
-    }
+    const int sms = ensure_vhead_ready<N_IN>(cur_device());
     switch (ncols) {
         case 1: vscore_launch<N_IN, 1>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
         case 2: vscore_launch<N_IN, 2>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
@@ -704,12 +730,13 @@ void vhead_dispatch(const void* proxy, const void* weights, const void* x_q8_1, 
         case 8: vscore_launch<N_IN, 8>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
         default: vscore_wide_launch<N_IN>(proxy, x_q8_1, y, n_out, ncols, vs, col_from, s); break;
     }
-    launch_pdl(mx_vrescore_kernel<N_IN>, dim3((unsigned) (2 * sms[dev])), dim3(VRESCORE), 0, s,
+    launch_pdl(mx_vrescore_kernel<N_IN>, dim3((unsigned) (2 * sms)), dim3(VRESCORE), 0, s,
                (const uint8_t*) weights, (const uint32_t*) x_q8_1, y, n_out, ncols, (const VScratch*) vs, col_from);
 }
 
 template <int N_IN>
 void vproxy_pack_dispatch(const void* mxfp8_rows, int64_t n, void* proxy, cudaStream_t s) {
+    ensure_vhead_ready<N_IN>(cur_device());
     cudaMemsetAsync(proxy, 0, vlevels_bytes(N_IN, n), s);
     const int64_t total = n * v_xblk(N_IN);
     mx_vproxy_pack_kernel<N_IN><<<(unsigned) ((total + 127) / 128), 128, 0, s>>>(

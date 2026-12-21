@@ -380,17 +380,29 @@ int main() {
         }
     }
 
-    // A warm victim rejects the second miss. The third is still eligible and clears the margin.
+    // Integer-look tiers restart admission counting at every threshold, including rejected claims.
+    {
+        uint16_t uses = 0;
+        for (int miss = 1; miss <= 6; ++miss) {
+            CHECK(count_miss(uses, 2) == (miss % 2 == 0));
+            CHECK(uses == miss % 2);
+        }
+    }
+
+    // Smooth heat: a warm victim rejects the second miss; the third stays eligible and clears the margin.
     {
         uint16_t uses = 0;
         float heat[] = {1.f, 0.f};
         for (int miss = 1; miss <= 3; ++miss) {
             decay_heat(heat, 2, 1, 64);
             heat[1] += 1.f;
-            CHECK(count_miss(uses, 2) == (miss >= 2));
+            CHECK(count_miss(uses, 2, true) == (miss >= 2));
             CHECK(heat_admits(heat[1], heat[0], 1.25f, 1.f) == (miss == 3));
         }
         CHECK(uses == 2);
+        uses = 0;   // a successful claim restarts admission counting
+        CHECK(!count_miss(uses, 2, true));
+        CHECK(count_miss(uses, 2, true));
     }
 
     // promotion by CPU uses: the kPromoteUses-th use earns it and the count starts over; the counts halve once per

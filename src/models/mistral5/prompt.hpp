@@ -125,7 +125,10 @@ private:
     void plan_rows(int rows, cudaStream_t st);
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
     void issue(int l, int rows);
-    size_t staging_bytes() const { return 2 * (size_t) stage_n_ * m_.stage_slot() + 4096; }
+    size_t staging_bank_bytes_for(int n) const { return n > 0 ? (size_t) n * m_.stage_slot() + 4096 : 0; }
+    size_t staging_bank_bytes() const { return staging_bank_bytes_for(stage_n_); }
+    size_t staging_bytes() const { return 2 * staging_bank_bytes(); }
+    bool has_staging() const { return staging_[0] != nullptr && staging_[1] != nullptr; }
     cudaError_t alloc_all();
     bool restore_tier(cudaStream_t st, std::string& err);
     void free_all();
@@ -151,7 +154,7 @@ private:
     // the experts: [n_moe][n_expert] up and down matrix addresses; the staging of two layers' experts off the card
     const void** up_ptrs_ = nullptr;
     const void** dn_ptrs_ = nullptr;
-    uint8_t* staging_ = nullptr;
+    uint8_t* staging_[2] = {nullptr, nullptr};
     int stage_n_ = 0;
     struct Staged {
         int k;

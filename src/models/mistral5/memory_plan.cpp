@@ -6,11 +6,13 @@
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/ram_load.hpp"
+#include "basalt/kernels/mx_vhead.hpp"
 #include "basalt/model/memory_plan.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "models/mistral5/session_internal.hpp"
+#include "models/mistral5/vhead_policy.hpp"
 
 #include <algorithm>
 
@@ -174,6 +176,18 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         p.why = "--max-context " + std::to_string(want) + " needs " + std::to_string(sz.need >> 20) + " MiB, " + std::to_string(free_b >> 20) +
                 " MiB available; lower --max-context or use --kv int8";
     }
+    if (p.why.empty()) {
+        VheadProxyBudget vb;
+        vb.head_supported = kernels::mx_vhead_supported((int) g.n_embd, (int) g.n_vocab, 1);
+        vb.free_bytes = free_b;
+        vb.need_bytes = sz.need;
+        vb.reserve_bytes = c.reserve;
+        vb.tier_headroom_bytes = 512ull << 20;
+        vb.explicit_tier_bytes = vhead_explicit_tier_bytes(req.expert_cache, req.diag_tier_vram, layers, g.n_expert, slot);
+        vb.proxy_bytes = vb.head_supported ? kernels::mx_vproxy_bytes((int) g.n_embd, g.n_vocab) : 0;
+        vb.ws_bytes = vb.head_supported ? kernels::mx_vhead_scratch_bytes() : 0;
+        if (vhead_proxy_fits(vb)) c.weights += vb.proxy_bytes + vb.ws_bytes;
+    }
     // what the start backs on the card beside the tier: the shared scratch and the slots' state, which come out of `need`
     // (the tier keeps it free), and the pool's first pages
     c.kv_full = sz.cells + (uint64_t) sz.slots * slot_bytes(g, mtp);
@@ -192,6 +206,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     t.caches = r.caches;
     t.vram_floor = c.reserve;
     t.cap = req.expert_cache > 0 ? req.expert_cache / layers : -1;
+    if (req.diag_tier_vram >= 0) t.cap = t.cap >= 0 ? std::min<int64_t>(t.cap, req.diag_tier_vram) : req.diag_tier_vram;
     platform::HostMemory hm;
     t.host_available = platform::host_available_memory(hm) ? hm.pinnable : ask.host_available;
     t.host_total = std::min(platform::total_physical_memory(), hm.cgroup_limit);

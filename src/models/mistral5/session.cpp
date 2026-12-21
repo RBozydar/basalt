@@ -123,13 +123,20 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     w.sel = sel_in_xr ? reinterpret_cast<int32_t*>(w.xr) : (int32_t*) a((size_t) sel_rows * g.top_k * 4);
     w.attn_scr = a(attn_scratch_bytes(batch ? R : std::min(w.pass, kRows), g.n_head, g.top_k, context));   // windows only: a chunk's rows take sdsa_attend_rows
     size_t top_bytes = 256;
-    for (int64_t kb = 16384;; kb <<= 1) {
-        const int64_t k = std::min(kb, context);
+    const auto account_top = [&](int64_t k) {
         const int n =
             batch ? w.pass : (int) std::max<int64_t>(1, std::min<int64_t>(w.pass, w.score_cap / std::max<int64_t>(k, 1)));
         top_bytes = std::max(top_bytes, idx_topk_scratch_bytes(n, g.top_k, k));
+    };
+    const int64_t min_chunk = std::max<int64_t>(8192, g.top_k);
+    if (min_chunk < context) account_top(min_chunk);
+    if (16384 < context) account_top(16384);
+    for (int64_t m = 1;; ++m) {
+        const int64_t k = m * min_chunk + 1;
         if (k >= context) break;
+        account_top(k);
     }
+    account_top(context);
     // In a prompt chunk, idx_topk finishes all passes before sdsa_attend_rows writes w.att.
     const bool top_in_att = chunk && share && top_bytes <= (size_t) att * sizeof(float);
     w.top_scr = top_in_att ? (void*) w.att : a(top_bytes);

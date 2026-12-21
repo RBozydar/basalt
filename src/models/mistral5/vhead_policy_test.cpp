@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <string>
 
 namespace m5 = basalt::models::mistral5;
@@ -158,6 +159,43 @@ int main() {
         b = base_budget();
         b.proxy_bytes = 0;
         check(!m5::vhead_proxy_fits(b), "zero proxy refused");
+
+        b = base_budget();
+        b.explicit_tier_bytes = b.free_bytes - b.need_bytes - b.reserve_bytes;
+        check(!m5::vhead_proxy_fits(b), "explicit expert slots take priority over proxy");
+        b.explicit_tier_bytes -= b.proxy_bytes + b.ws_bytes;
+        check(m5::vhead_proxy_fits(b), "proxy fits beside all explicit expert slots at exact boundary");
+        ++b.explicit_tier_bytes;
+        check(!m5::vhead_proxy_fits(b), "proxy cannot displace one byte of explicit slots");
+
+        b = base_budget();
+        b.explicit_tier_bytes = 1;
+        b.free_bytes = b.need_bytes + b.reserve_bytes + b.tier_headroom_bytes + b.proxy_bytes + b.ws_bytes;
+        check(m5::vhead_proxy_fits(b), "small explicit placement preserves minimum tier headroom");
+        --b.free_bytes;
+        check(!m5::vhead_proxy_fits(b), "explicit placement does not replace minimum headroom");
+
+        constexpr uint64_t max = std::numeric_limits<uint64_t>::max();
+        b = base_budget();
+        b.free_bytes = max;
+        b.explicit_tier_bytes = max;
+        check(!m5::vhead_proxy_fits(b), "maximum explicit bytes cannot overflow the budget");
+        b.explicit_tier_bytes = max - b.need_bytes - b.reserve_bytes - b.proxy_bytes - b.ws_bytes;
+        check(m5::vhead_proxy_fits(b), "maximum free bytes fit an exact explicit boundary");
+        ++b.ws_bytes;
+        check(!m5::vhead_proxy_fits(b), "maximum free bytes reject a one-byte excess");
+        b = base_budget();
+        b.free_bytes = max;
+        b.proxy_bytes = max;
+        check(!m5::vhead_proxy_fits(b), "proxy plus workspace cannot overflow");
+
+        check(m5::vhead_explicit_tier_bytes(0, -1, 3, 8, 100) == 0, "auto-sizing has no explicit bytes");
+        check(m5::vhead_explicit_tier_bytes(11, -1, 3, 8, 100) == 900, "expert cache rounds down per layer");
+        check(m5::vhead_explicit_tier_bytes(100, -1, 3, 8, 100) == 2400, "expert cache stops at all experts");
+        check(m5::vhead_explicit_tier_bytes(0, 4, 3, 8, 100) == 1200, "diagnostic cap is per layer");
+        check(m5::vhead_explicit_tier_bytes(0, 0, 3, 8, 100) == 0, "zero diagnostic cap requests no slots");
+        check(m5::vhead_explicit_tier_bytes(12, 2, 3, 8, 100) == 1200, "diagnostic cap cannot trim exact cache request");
+        check(m5::vhead_explicit_tier_bytes(12, -1, 3, 8, max) == max, "explicit slot bytes saturate on overflow");
     }
 
     if (g_fail == 0) std::printf("mistral5_vhead_policy_test: OK\n");

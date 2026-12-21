@@ -2,7 +2,9 @@
 // exact-recompute state.  Free of CUDA so a CPU unit test drives every predicate and fallback transition directly.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <string>
 
 namespace basalt::models::mistral5 {
@@ -75,23 +77,35 @@ struct VheadProxyBudget {
     uint64_t need_bytes = 0;            ///< KV pool + slot state + shared scratch + module room
     uint64_t reserve_bytes = 0;         ///< VRAM reserve floor (--vram-reserve-mib)
     uint64_t tier_headroom_bytes = 0;   ///< minimum VRAM kept free for expert tier / runtime headroom
+    uint64_t explicit_tier_bytes = 0;   ///< device slots requested explicitly; zero when auto-sizing
     uint64_t proxy_bytes = 0;           ///< mx_vproxy_bytes(n_embd, n_vocab)
     uint64_t ws_bytes = 0;              ///< mx_vhead_scratch_bytes()
 };
 
-/// True when allocating the 2-bit MXFP8 verify-head proxy and scratch before `open_tier()` keeps `need_bytes +
-/// reserve_bytes + tier_headroom_bytes` untouched so `--max-context` is never refused and tight cards are not starved.
+/// Device bytes of an explicit placement, matching the tier's whole-layer rounding and expert-count limit.
+inline uint64_t vhead_explicit_tier_bytes(int64_t expert_cache, int64_t diag_tier_vram, int layers, int experts,
+                                         uint64_t slot) {
+    if (layers <= 0 || experts <= 0) return 0;
+    const int64_t per_layer = expert_cache > 0 ? std::min<int64_t>(expert_cache / layers, experts)
+                                             : std::clamp<int64_t>(diag_tier_vram, 0, experts);
+    const uint64_t slots = (uint64_t) per_layer * (uint64_t) layers;
+    if (slots && slot > std::numeric_limits<uint64_t>::max() / slots) return std::numeric_limits<uint64_t>::max();
+    return slots * slot;
+}
+
+/// The optional proxy preserves the context, reserve, and at least the explicitly requested expert placement.
 inline bool vhead_proxy_fits(const VheadProxyBudget& b) {
     if (!b.head_supported || b.proxy_bytes == 0 || b.ws_bytes == 0) return false;
-    const uint64_t total_proxy = b.proxy_bytes + b.ws_bytes;
-    if (total_proxy < b.proxy_bytes) return false;
     if (b.free_bytes < b.reserve_bytes) return false;
     uint64_t avail = b.free_bytes - b.reserve_bytes;
     if (avail < b.need_bytes) return false;
     avail -= b.need_bytes;
-    if (avail < b.tier_headroom_bytes) return false;
-    avail -= b.tier_headroom_bytes;
-    return avail >= total_proxy;
+    const uint64_t tier = std::max(b.tier_headroom_bytes, b.explicit_tier_bytes);
+    if (avail < tier) return false;
+    avail -= tier;
+    if (avail < b.proxy_bytes) return false;
+    avail -= b.proxy_bytes;
+    return avail >= b.ws_bytes;
 }
 
 }  // namespace basalt::models::mistral5

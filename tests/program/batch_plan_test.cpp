@@ -791,13 +791,31 @@ int run_batch_plan_test() {
         // NaN / extreme-ms guards in observe() and shares() stay finite without UB
         basalt::program::serve::DraftCost guard_dc;
         guard_dc.set_experts(16, 4);
-        guard_dc.observe(8, 1e-9);   // below 1e-6 floor -> ignored
-        check(!guard_dc.ready(), "DraftCost: sub-microsecond observe() is ignored");
+        const int guard_rows[] = {2, 4, 8, 16};
+        for (int i = 0; i < 16; ++i) {
+            const int r = guard_rows[i % 4];
+            guard_dc.observe(r, 6.0 + 0.5 * r);
+        }
+        check(guard_dc.ready(), "DraftCost: valid varied windows produce a fitted model");
+        double guard_ms[4];
+        for (int i = 0; i < 4; ++i) guard_ms[i] = guard_dc.predict(guard_rows[i]);
+        auto guard_before = guard_dc;   // shares() advances probing state; compare from identical states
+        const Rows guard_shares = guard_before.shares(mix2, 8, 16);
+        const double invalid_ms[] = {1e-9, 0.0, -1.0, std::numeric_limits<double>::quiet_NaN(),
+                                     std::numeric_limits<double>::infinity()};
+        for (int i = 0; i < 32; ++i) guard_dc.observe(guard_rows[i % 4], invalid_ms[i % 5]);
+        check(guard_dc.ready(), "DraftCost: invalid observations preserve fitted readiness");
+        for (int i = 0; i < 4; ++i)
+            check(guard_dc.predict(guard_rows[i]) == guard_ms[i], "DraftCost: invalid observations preserve predictions");
+        check(guard_dc.shares(mix2, 8, 16) == guard_shares, "DraftCost: invalid observations preserve shares");
+        basalt::program::serve::DraftCost fresh;
+        for (int i = 0; i < 20; ++i) fresh.observe(8, 1e-9);
+        check(!fresh.ready(), "DraftCost: repeated sub-microsecond observations cannot fit a fresh model");
         const Joint nan_joint = {
             {std::numeric_limits<double>::quiet_NaN(), 0.90, -0.5, 0.0},
             {0.80, std::numeric_limits<double>::infinity(), 0.40},
         };
-        const Rows nan_sh = guard_dc.shares(nan_joint, 6, 16);
+        const Rows nan_sh = fresh.shares(nan_joint, 6, 16);
         check(nan_sh == Rows({2, 3}), "DraftCost: shares() ignores NaN, Inf, and non-positive joint entries");
 
         // Bucket-aware pricing: step-8 buckets past 32 (32, 40, 48, ...) fill free padding rows instead of stopping mid-bucket

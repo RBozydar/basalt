@@ -168,7 +168,7 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
         } else {
             lk.dev[i] = nullptr;
             lk.host[i] = blob_of(layer, e);
-            lk.again[i] = s_.admit_uses > 0 ? core::policy::count_miss(uses_[idx], s_.admit_uses)
+            lk.again[i] = s_.admit_uses > 0 ? core::policy::count_miss(uses_[idx], s_.admit_uses, !heat_.empty())
                                             : core::policy::repeat_miss(last_miss_[idx], token_, core::policy::kPromoteWindow);
             ++(core::policy::file_lookup(pinned(layer, e), lk.reading[i]) ? file_hits_ : ram_hits_);
             last_miss_[idx] = token_ + 1;

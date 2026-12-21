@@ -153,7 +153,7 @@ int main(int argc, char** argv) {
     std::string only;
     for (int a = 3; a < argc; ++a) {
         const std::string arg = argv[a];
-        if (arg == "spread" || arg == "flat") only = arg;
+        if (arg == "spread" || arg == "flat" || arg == "top64") only = arg;
         else n_in = std::atoi(argv[a]);
     }
     if (!k::mx_vhead_supported(n_in, rows, 1)) {
@@ -408,9 +408,9 @@ int main(int argc, char** argv) {
                 skip_bad += std::memcmp(cbuf.data(), b.data(), cbuf.size() * 4) != 0;
             }
 
-            // CUDA Graph capture and repeated replay check for nc in {1, 4}.
+            // CUDA Graph capture and repeated replay check for nc in {1, 4, 16}.
             long graph_bad = 0;
-            if (nc == 1 || nc == 4) {
+            if (nc == 1 || nc == 4 || nc == 16) {
                 cudaGraph_t graph = nullptr;
                 cudaGraphExec_t exec = nullptr;
                 ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed), "graph begin");
@@ -480,6 +480,125 @@ int main(int argc, char** argv) {
     const float flat_scale[8] = {1.0f, 0.05f, 1.0f, 0.02f, 1.0f, 0.1f, 0.05f, 1.0f};
     if (only.empty() || only == "spread") run_set("spread", spread_scale);
     if (only.empty() || only == "flat") run_set("flat", flat_scale);
+
+    // Direct exact top-64 set & argmax parity against full-vocab native_mxfp8_mmvq across realistic LLM logit
+    // distributions (peaked softmax, near-tie top-2, flat tail, and mixed batches) at T in {1, 4, 16}.
+    if (only.empty() || only == "top64") {
+        enum class DistKind { Peaked, NearTie, FlatTail, Mixed };
+        const int topk = std::min(rows, 64);
+        const int dist_cols = 16;
+        std::vector<int> perm(static_cast<size_t>(rows));
+        for (int r = 0; r < rows; ++r) perm[static_cast<size_t>(r)] = r;
+        std::vector<float> dq0(static_cast<size_t>(n_in)), dq1(static_cast<size_t>(n_in)),
+            dqk(static_cast<size_t>(n_in));
+        std::vector<float> hx_dist(static_cast<size_t>(dist_cols) * static_cast<size_t>(n_in));
+
+        auto build_col = [&](int col, DistKind kind, std::mt19937& drng) {
+            const DistKind eff =
+                kind == DistKind::Mixed ? (col % 3 == 0 ? DistKind::Peaked : col % 3 == 1 ? DistKind::NearTie : DistKind::FlatTail)
+                                        : kind;
+            for (int k = 0; k < topk; ++k) {
+                std::uniform_int_distribution<int> pick(k, rows - 1);
+                std::swap(perm[static_cast<size_t>(k)], perm[static_cast<size_t>(pick(drng))]);
+            }
+            float* xc = &hx_dist[static_cast<size_t>(col) * static_cast<size_t>(n_in)];
+            const float beta = eff == DistKind::FlatTail ? 0.35f : 0.40f;
+            for (int i = 0; i < n_in; ++i) xc[i] = beta * nd(drng);
+            double norm2_1 = 0.0;
+            for (int k = 0; k < topk; ++k) {
+                const int r = perm[static_cast<size_t>(k)];
+                dequant_row(&hw[static_cast<size_t>(r) * static_cast<size_t>(qpr) * kMxBlk], qpr, dqk.data());
+                double n2 = 0.0;
+                for (int i = 0; i < n_in; ++i) n2 += static_cast<double>(dqk[static_cast<size_t>(i)]) * dqk[static_cast<size_t>(i)];
+                if (n2 < 1e-12) continue;
+                float alpha = 0.0f;
+                if (eff == DistKind::Peaked) {
+                    alpha = k == 0 ? 20.0f : k == 1 ? 12.0f : 10.5f - 3.5f * static_cast<float>(k - 2) / std::max(1, topk - 2);
+                } else if (eff == DistKind::NearTie) {
+                    alpha = k <= 1 ? 18.0f : 10.5f - 3.5f * static_cast<float>(k - 2) / std::max(1, topk - 2);
+                } else {
+                    alpha = k == 0 ? 6.0f : k == 1 ? 5.5f : 5.0f - 1.5f * static_cast<float>(k - 2) / std::max(1, topk - 2);
+                }
+                const float scale_k = static_cast<float>(alpha / n2);
+                for (int i = 0; i < n_in; ++i) xc[i] += scale_k * dqk[static_cast<size_t>(i)];
+                if (k == 0) dq0 = dqk;
+                if (k == 1) {
+                    dq1 = dqk;
+                    norm2_1 = n2;
+                }
+            }
+            if (eff == DistKind::NearTie && topk >= 2 && norm2_1 > 1e-12) {
+                double d0 = 0.0, d1 = 0.0;
+                for (int i = 0; i < n_in; ++i) {
+                    d0 += static_cast<double>(dq0[static_cast<size_t>(i)]) * xc[i];
+                    d1 += static_cast<double>(dq1[static_cast<size_t>(i)]) * xc[i];
+                }
+                const float adjust = static_cast<float>(((d0 - d1) - 0.02) / norm2_1);
+                for (int i = 0; i < n_in; ++i) xc[i] += adjust * dq1[static_cast<size_t>(i)];
+            }
+        };
+
+        struct DistSpec {
+            const char* name;
+            DistKind kind;
+            std::vector<int> widths;
+        };
+        const std::vector<DistSpec> specs = {
+            {"peaked", DistKind::Peaked, {1, 4, 16}},
+            {"near-tie", DistKind::NearTie, {1, 4, 16}},
+            {"flat-tail", DistKind::FlatTail, {1, 4, 16}},
+            {"mixed", DistKind::Mixed, {4, 16}},
+        };
+
+        std::mt19937 drng(2026);
+        std::vector<int> idx_ref(static_cast<size_t>(rows)), idx_got(static_cast<size_t>(rows));
+        for (const DistSpec& sp : specs) {
+            for (int c = 0; c < dist_cols; ++c) build_col(c, sp.kind, drng);
+            ck(cudaMemcpy(x, hx_dist.data(), hx_dist.size() * 4, cudaMemcpyHostToDevice), "x dist");
+            k::native_quantize_q8_1(x, xq, n_in, dist_cols, s);
+            ck(cudaStreamSynchronize(s), "quantize dist");
+
+            for (int nc : sp.widths) {
+                k::native_mxfp8_mmvq(w, xq, y0, n_in, rows, nc, s);
+                k::mx_vhead(proxy, w, xq, y1, n_in, rows, nc, scratch, s);
+                ck(cudaStreamSynchronize(s), "sync dist");
+
+                std::vector<float> a(static_cast<size_t>(nc) * static_cast<size_t>(rows));
+                std::vector<float> b(static_cast<size_t>(nc) * static_cast<size_t>(rows));
+                ck(cudaMemcpy(a.data(), y0, a.size() * 4, cudaMemcpyDeviceToHost), "dist a");
+                ck(cudaMemcpy(b.data(), y1, b.size() * 4, cudaMemcpyDeviceToHost), "dist b");
+
+                long argmax_bad = 0, recall_miss = 0, ulp_bad = 0;
+                for (int c = 0; c < nc; ++c) {
+                    const float* ac = &a[static_cast<size_t>(c) * static_cast<size_t>(rows)];
+                    const float* bc = &b[static_cast<size_t>(c) * static_cast<size_t>(rows)];
+                    for (int r = 0; r < rows; ++r) {
+                        idx_ref[static_cast<size_t>(r)] = r;
+                        idx_got[static_cast<size_t>(r)] = r;
+                    }
+                    auto by_ref = [ac](int i, int j) { return ac[i] != ac[j] ? ac[i] > ac[j] : i < j; };
+                    auto by_got = [bc](int i, int j) { return bc[i] != bc[j] ? bc[i] > bc[j] : i < j; };
+                    std::partial_sort(idx_ref.begin(), idx_ref.begin() + topk, idx_ref.end(), by_ref);
+                    std::partial_sort(idx_got.begin(), idx_got.begin() + topk, idx_got.end(), by_got);
+
+                    if (idx_ref[0] != idx_got[0] || std::memcmp(&ac[idx_ref[0]], &bc[idx_got[0]], 4) != 0) ++argmax_bad;
+
+                    std::vector<int> s_ref(idx_ref.begin(), idx_ref.begin() + topk);
+                    std::vector<int> s_got(idx_got.begin(), idx_got.begin() + topk);
+                    std::sort(s_ref.begin(), s_ref.end());
+                    std::sort(s_got.begin(), s_got.end());
+                    for (int r : s_ref) {
+                        if (!std::binary_search(s_got.begin(), s_got.end(), r)) ++recall_miss;
+                        if (std::memcmp(&ac[r], &bc[r], 4) != 0) ++ulp_bad;
+                    }
+                }
+                const bool bad = argmax_bad || recall_miss || ulp_bad;
+                std::printf("top64 %-9s T=%-2d  argmax_bad=%ld  recall_miss=%ld/%d  ulp_bad=%ld  %s\n",
+                            sp.name, nc, argmax_bad, recall_miss, nc * topk, ulp_bad, bad ? "FAIL" : "OK");
+                if (bad) fail = 1;
+            }
+        }
+    }
 
     ck(cudaFree(d_cf), "free cf");
     ck(cudaFree(flush), "free flush");

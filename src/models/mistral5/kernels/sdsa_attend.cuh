@@ -1,6 +1,5 @@
-// src/models/mistral5/kernels/sdsa_attend.cuh - pipelined FP16 (FP8/int8 cache) and BF16 (BF16 cache) MMA attention
-// stages (chunked decode and whole-row prompt) and parallel (head, row) merge stage (fp32 and bit-exact fused Q8_1) for
-// Mistral 5 sparse MQA.
+// src/models/mistral5/kernels/sdsa_attend.cuh - pipelined BF16 MMA attention stages (chunked decode and whole-row
+// prompt) and parallel (head, row) merge stage (fp32 and bit-exact fused Q8_1) for Mistral 5 sparse MQA.
 #pragma once
 
 #include "basalt/kernels/q8_1_fm.cuh"
@@ -8,11 +7,9 @@
 #include "kernels/cuda/fp4_cvt.cuh"
 
 #include <cuda_bf16.h>
-#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <cstdint>
-#include <type_traits>
 
 namespace basalt::models::mistral5 {
 namespace {
@@ -21,7 +18,7 @@ constexpr int kAttnThreads = 256;
 constexpr int kAttnKeys = 32;
 constexpr int kAttnChunk = 64;
 constexpr int kAttnSlice = 128;           // rows a scratch holds
-constexpr int kKvLd = kSdsaHeadDim + 8;   // 16-bit staged row: 528 B, so ldmatrix's 8 rows hit 32 banks
+constexpr int kKvLd = kSdsaHeadDim + 8;   // bf16 a staged row: 528 B, so ldmatrix's 8 rows hit 32 banks
 constexpr int kPLd = kAttnKeys + 8;
 constexpr int kMaxCachedChunks = 64;
 
@@ -31,10 +28,6 @@ struct Part {
 
 __device__ __forceinline__ uint32_t pack_bf16(float lo, float hi) {
     const __nv_bfloat162 v = __floats2bfloat162_rn(lo, hi);
-    return *reinterpret_cast<const uint32_t*>(&v);
-}
-__device__ __forceinline__ uint32_t pack_f16(float lo, float hi) {
-    const __half2 v = __floats2half2_rn(lo, hi);
     return *reinterpret_cast<const uint32_t*>(&v);
 }
 __device__ __forceinline__ uint32_t smem_u32(const void* p) { return (uint32_t) __cvta_generic_to_shared(p); }
@@ -54,53 +47,46 @@ __device__ __forceinline__ void mma_bf16(float (&c)[4], const uint32_t (&a)[4], 
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
-__device__ __forceinline__ void mma_f16(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-}
 
-__device__ __forceinline__ uint2 e4m3x4_to_f16x4(uint32_t c4) {
+__device__ __forceinline__ uint2 e4m3x4_to_bf16x4(uint32_t c4) {
     uint32_t h0, h1;
     ::basalt::kernels::e4m3x4_f16x2(c4, h0, h1);
-    return make_uint2(h0, h1);
+    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&h0));
+    const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
+    return make_uint2(pack_bf16(f0.x, f0.y), pack_bf16(f1.x, f1.y));
 }
 
-__device__ __forceinline__ uint2 int8x4_to_f16x4(uint32_t c4) {
+__device__ __forceinline__ uint2 int8x4_to_bf16x4(uint32_t c4) {
     const uint32_t u4 = c4 ^ 0x80808080u;
     const uint32_t h0u = __byte_perm(u4, 0x00006400u, 0x5150u);
     const uint32_t h1u = __byte_perm(u4, 0x00006400u, 0x5352u);
     const __half2 bias = __float2half2_rn(-1152.0f);
-    const __half2 h0 = __hadd2(*reinterpret_cast<const __half2*>(&h0u), bias);
-    const __half2 h1 = __hadd2(*reinterpret_cast<const __half2*>(&h1u), bias);
-    return make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
+    const float2 f0 = __half22float2(__hadd2(*reinterpret_cast<const __half2*>(&h0u), bias));
+    const float2 f1 = __half22float2(__hadd2(*reinterpret_cast<const __half2*>(&h1u), bias));
+    return make_uint2(pack_bf16(f0.x, f0.y), pack_bf16(f1.x, f1.y));
 }
 
 template <KvFmt F>
-__device__ __forceinline__ void unpack16_to_smem(uint4 raw, __half* dst) {
-    const uint2 p0 = F == KvFmt::Fp8 ? e4m3x4_to_f16x4(raw.x) : int8x4_to_f16x4(raw.x);
-    const uint2 p1 = F == KvFmt::Fp8 ? e4m3x4_to_f16x4(raw.y) : int8x4_to_f16x4(raw.y);
+__device__ __forceinline__ void unpack16_to_smem(uint4 raw, __nv_bfloat16* dst) {
+    const uint2 p0 = F == KvFmt::Fp8 ? e4m3x4_to_bf16x4(raw.x) : int8x4_to_bf16x4(raw.x);
+    const uint2 p1 = F == KvFmt::Fp8 ? e4m3x4_to_bf16x4(raw.y) : int8x4_to_bf16x4(raw.y);
     *reinterpret_cast<uint4*>(dst) = make_uint4(p0.x, p0.y, p1.x, p1.y);
-    const uint2 p2 = F == KvFmt::Fp8 ? e4m3x4_to_f16x4(raw.z) : int8x4_to_f16x4(raw.z);
-    const uint2 p3 = F == KvFmt::Fp8 ? e4m3x4_to_f16x4(raw.w) : int8x4_to_f16x4(raw.w);
+    const uint2 p2 = F == KvFmt::Fp8 ? e4m3x4_to_bf16x4(raw.z) : int8x4_to_bf16x4(raw.z);
+    const uint2 p3 = F == KvFmt::Fp8 ? e4m3x4_to_bf16x4(raw.w) : int8x4_to_bf16x4(raw.w);
     *reinterpret_cast<uint4*>(dst + 8) = make_uint4(p2.x, p2.y, p3.x, p3.y);
 }
 
 // Single K/V staging buffer plus unioned s/p keeps static block smem below half of the 48 KiB carveout for 2 blocks/SM.
-template <class Elem>
 struct AttnSmem {
-    Elem kv[kAttnKeys][kKvLd];
+    __nv_bfloat16 kv[kAttnKeys][kKvLd];
     union {
         float s[2][kSdsaMaxHeads][kAttnKeys];
-        Elem p[2][kSdsaMaxHeads][kPLd];
+        __nv_bfloat16 p[2][kSdsaMaxHeads][kPLd];
     };
     float ks[2][kAttnKeys], vs[2][kAttnKeys];
     float m[kSdsaMaxHeads], l[kSdsaMaxHeads], alpha[kSdsaMaxHeads];
-    float qscale[kSdsaMaxHeads], qinv[kSdsaMaxHeads];
-    float vs_max[2], vs_inv[2];
 };
-static_assert(sizeof(AttnSmem<__half>) <= 22528, "AttnSmem must fit 2 blocks per SM in 48 KiB static smem");
-static_assert(sizeof(AttnSmem<__nv_bfloat16>) <= 22528, "AttnSmem must fit 2 blocks per SM in 48 KiB static smem");
+static_assert(sizeof(AttnSmem) <= 22528, "AttnSmem must fit 2 blocks per SM in 48 KiB static smem");
 
 template <KvFmt F>
 struct RawTile {
@@ -147,8 +133,8 @@ __device__ __forceinline__ RawTile<F> load_raw_part(const uint8_t* __restrict__ 
     return r;
 }
 
-template <KvFmt F, class Elem>
-__device__ __forceinline__ void store_raw_tile(const RawTile<F>& r, AttnSmem<Elem>& sm, int kk0, int kk1, int e_off) {
+template <KvFmt F>
+__device__ __forceinline__ void store_raw_tile(const RawTile<F>& r, AttnSmem& sm, int kk0, int kk1, int e_off) {
     if constexpr (F == KvFmt::Bf16) {
         *reinterpret_cast<uint4*>(&sm.kv[kk0][e_off]) = r.a0;
         *reinterpret_cast<uint4*>(&sm.kv[kk0][e_off + 8]) = r.a0b;
@@ -161,8 +147,6 @@ __device__ __forceinline__ void store_raw_tile(const RawTile<F>& r, AttnSmem<Ele
 }
 
 // Warps 0-3 take dims 0-127 (scale group 0), 4-7 dims 128-255; K and V global gathers overlap with PV and QK^T MMAs.
-// FP8 and int8 caches run directly on FP16 MMA with per-head power-of-two Q scaling and per-tile V-scale normalization so
-// neither Q nor P can overflow or underflow FP16. BF16 caches stay on BF16 MMA.
 // WHOLE_ROW == false: chunk c of row r0 + blockIdx.y into parts/outs; WHOLE_ROW == true: all keys of row r0 + blockIdx.x
 // normalised directly into out.
 template <KvFmt F, bool WHOLE_ROW>
@@ -170,7 +154,6 @@ __device__ void attend_tiles_stage(const float* __restrict__ q, int64_t ld_q, co
                                    const int32_t* __restrict__ sel, int heads, int top_k, float scale,
                                    const uint8_t* __restrict__ cache, size_t rb, int chunks, Part* __restrict__ parts,
                                    float* __restrict__ outs, float* __restrict__ out, int r0) {
-    using Elem = std::conditional_t<F == KvFmt::Bf16, __nv_bfloat16, __half>;
     const int rs = WHOLE_ROW ? (int) blockIdx.x : (int) blockIdx.y;
     const int r = r0 + rs;
     const int c = WHOLE_ROW ? 0 : (int) blockIdx.x;
@@ -180,7 +163,7 @@ __device__ void attend_tiles_stage(const float* __restrict__ q, int64_t ld_q, co
     if (k0 >= nk) return;
     const int32_t k1 = WHOLE_ROW ? nk : min(nk, k0 + kAttnChunk);
     const bool aligned16 = ((((uintptr_t) cache) | rb) & 15u) == 0u;
-    __shared__ __align__(16) AttnSmem<Elem> sm;
+    __shared__ __align__(16) AttnSmem sm;
     const int tid = (int) threadIdx.x;
     const int warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
     const int grp = warp >> 2, wq = warp & 3;
@@ -199,63 +182,22 @@ __device__ void attend_tiles_stage(const float* __restrict__ q, int64_t ld_q, co
         return load_f4_checked(cache + (size_t) key * rb + 2 * kSdsaHeadDim, aligned16);
     };
 
-    const float* qr = q + (size_t) r * ld_q;
+    uint32_t qa[8][4];
+    {
+        const float* qr = q + (size_t) r * ld_q;
+        auto at = [&](int h, int d) { return h < heads ? qr[(size_t) h * kSdsaHeadDim + d] : 0.f; };
+#pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            const int d = grp * 128 + ks * 16 + 2 * t;
+            qa[ks][0] = pack_bf16(at(g, d), at(g, d + 1));
+            qa[ks][1] = pack_bf16(at(g + 8, d), at(g + 8, d + 1));
+            qa[ks][2] = pack_bf16(at(g, d + 8), at(g, d + 9));
+            qa[ks][3] = pack_bf16(at(g + 8, d + 8), at(g + 8, d + 9));
+        }
+    }
     if (tid < kSdsaMaxHeads) {
         sm.m[tid] = -INFINITY;
         sm.l[tid] = 0.f;
-    }
-    if constexpr (F != KvFmt::Bf16) {
-        const int h = tid >> 4, sub = tid & 15;
-        float amax = 0.f;
-        if (h < heads) {
-            const float* qh = qr + (size_t) h * kSdsaHeadDim;
-#pragma unroll
-            for (int i = 0; i < kSdsaHeadDim / 16; ++i) amax = fmaxf(amax, fabsf(qh[i * 16 + sub]));
-        }
-#pragma unroll
-        for (int o2 = 8; o2; o2 >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o2));
-        if (sub == 0) {
-            // Exact power-of-two scale puts max |q * qi| in [1, 2): zero exponent rounding, no FP16 overflow/underflow.
-            float qs = 1.f, qi = 0.f;
-            const uint32_t exp_bits = __float_as_uint(amax) & 0x7F800000u;
-            if (amax > 0.f && exp_bits != 0x7F800000u) {
-                if (exp_bits != 0u) {
-                    qs = __uint_as_float(exp_bits);
-                    qi = 1.f / qs;
-                } else {
-                    qs = __uint_as_float(0x00800000u);   // 2^-126
-                    qi = __uint_as_float(0x7E800000u);   // 2^+126
-                }
-            }
-            sm.qscale[h] = scale * qs;
-            sm.qinv[h] = qi;
-        }
-        __syncthreads();
-    }
-
-    uint32_t qa[8][4];
-    {
-        auto at = [&](int h, int d) { return h < heads ? qr[(size_t) h * kSdsaHeadDim + d] : 0.f; };
-        if constexpr (F == KvFmt::Bf16) {
-#pragma unroll
-            for (int ks = 0; ks < 8; ++ks) {
-                const int d = grp * 128 + ks * 16 + 2 * t;
-                qa[ks][0] = pack_bf16(at(g, d), at(g, d + 1));
-                qa[ks][1] = pack_bf16(at(g + 8, d), at(g + 8, d + 1));
-                qa[ks][2] = pack_bf16(at(g, d + 8), at(g, d + 9));
-                qa[ks][3] = pack_bf16(at(g + 8, d + 8), at(g + 8, d + 9));
-            }
-        } else {
-            const float qi0 = sm.qinv[g], qi1 = sm.qinv[g + 8];
-#pragma unroll
-            for (int ks = 0; ks < 8; ++ks) {
-                const int d = grp * 128 + ks * 16 + 2 * t;
-                qa[ks][0] = pack_f16(at(g, d) * qi0, at(g, d + 1) * qi0);
-                qa[ks][1] = pack_f16(at(g + 8, d) * qi1, at(g + 8, d + 1) * qi1);
-                qa[ks][2] = pack_f16(at(g, d + 8) * qi0, at(g, d + 9) * qi0);
-                qa[ks][3] = pack_f16(at(g + 8, d + 8) * qi1, at(g + 8, d + 9) * qi1);
-            }
-        }
     }
 
     int nt = min(kAttnKeys, k1 - k0);
@@ -272,20 +214,6 @@ __device__ void attend_tiles_stage(const float* __restrict__ q, int64_t ld_q, co
             sm.ks[1][tid] = sc_reg.y;
             sm.vs[0][tid] = sc_reg.z;
             sm.vs[1][tid] = sc_reg.w;
-            if constexpr (F != KvFmt::Bf16) {
-                float vm0 = sc_reg.z, vm1 = sc_reg.w;
-#pragma unroll
-                for (int o2 = 16; o2; o2 >>= 1) {
-                    vm0 = fmaxf(vm0, __shfl_xor_sync(0xffffffffu, vm0, o2));
-                    vm1 = fmaxf(vm1, __shfl_xor_sync(0xffffffffu, vm1, o2));
-                }
-                if (tid == 0) {
-                    sm.vs_max[0] = vm0;
-                    sm.vs_max[1] = vm1;
-                    sm.vs_inv[0] = vm0 > 0.f ? 1.f / vm0 : 0.f;
-                    sm.vs_inv[1] = vm1 > 0.f ? 1.f / vm1 : 0.f;
-                }
-            }
         }
         __syncthreads();
 
@@ -298,8 +226,7 @@ __device__ void attend_tiles_stage(const float* __restrict__ q, int64_t ld_q, co
             for (int ks = 0; ks < 8; ++ks) {
                 uint32_t b0, b1;
                 ldsm_x2(b0, b1, &sm.kv[wq * 8 + (lane & 7)][grp * 128 + ks * 16 + ((lane >> 3) & 1) * 8]);
-                if constexpr (F == KvFmt::Bf16) mma_bf16(acc, qa[ks], b0, b1);
-                else mma_f16(acc, qa[ks], b0, b1);
+                mma_bf16(acc, qa[ks], b0, b1);
             }
             const int kk = wq * 8 + 2 * t;
             sm.s[grp][g][kk] = acc[0] * sm.ks[grp][kk];
@@ -311,11 +238,10 @@ __device__ void attend_tiles_stage(const float* __restrict__ q, int64_t ld_q, co
 
         {
             const int h = tid >> 4, kp = (tid & 15) * 2;
-            const float sc_h = F == KvFmt::Bf16 ? scale : sm.qscale[h];
             float sv[2], mx = -INFINITY;
 #pragma unroll
             for (int e = 0; e < 2; ++e) {
-                sv[e] = h < heads && kp + e < nt ? (sm.s[0][h][kp + e] + sm.s[1][h][kp + e]) * sc_h : -INFINITY;
+                sv[e] = h < heads && kp + e < nt ? (sm.s[0][h][kp + e] + sm.s[1][h][kp + e]) * scale : -INFINITY;
                 mx = fmaxf(mx, sv[e]);
             }
             __syncthreads();   // sm.s is read by all threads before sm.p reuses its union storage
@@ -327,13 +253,8 @@ __device__ void attend_tiles_stage(const float* __restrict__ q, int64_t ld_q, co
             for (int e = 0; e < 2; ++e) {
                 const float pv = sv[e] == -INFINITY ? 0.f : expf(sv[e] - mn);
                 ps += pv;
-                if constexpr (F == KvFmt::Bf16) {
-                    sm.p[0][h][kp + e] = __float2bfloat16_rn(pv * sm.vs[0][kp + e]);
-                    sm.p[1][h][kp + e] = __float2bfloat16_rn(pv * sm.vs[1][kp + e]);
-                } else {
-                    sm.p[0][h][kp + e] = __float2half_rn(pv * (sm.vs[0][kp + e] * sm.vs_inv[0]));
-                    sm.p[1][h][kp + e] = __float2half_rn(pv * (sm.vs[1][kp + e] * sm.vs_inv[1]));
-                }
+                sm.p[0][h][kp + e] = __float2bfloat16_rn(pv * sm.vs[0][kp + e]);
+                sm.p[1][h][kp + e] = __float2bfloat16_rn(pv * sm.vs[1][kp + e]);
             }
 #pragma unroll
             for (int o2 = 8; o2; o2 >>= 1) ps += __shfl_xor_sync(0xffffffffu, ps, o2);
@@ -360,41 +281,19 @@ __device__ void attend_tiles_stage(const float* __restrict__ q, int64_t ld_q, co
 
         {
             const float a0 = sm.alpha[g], a1 = sm.alpha[g + 8];
-            if constexpr (F == KvFmt::Bf16) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                o[j][0] *= a0; o[j][1] *= a0; o[j][2] *= a1; o[j][3] *= a1;
+            }
+#pragma unroll
+            for (int ks = 0; ks < kAttnKeys / 16; ++ks) {
+                uint32_t pa[4];
+                ldsm_x4(pa, &sm.p[grp][lane & 15][ks * 16 + (lane >> 4) * 8]);
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    o[j][0] *= a0; o[j][1] *= a0; o[j][2] *= a1; o[j][3] *= a1;
-                }
-#pragma unroll
-                for (int ks = 0; ks < kAttnKeys / 16; ++ks) {
-                    uint32_t pa[4];
-                    ldsm_x4(pa, &sm.p[grp][lane & 15][ks * 16 + (lane >> 4) * 8]);
-#pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        uint32_t b0, b1;
-                        ldsm_x2_t(b0, b1, &sm.kv[ks * 16 + (lane & 15)][grp * 128 + wq * 32 + j * 8]);
-                        mma_bf16(o[j], pa, b0, b1);
-                    }
-                }
-            } else {
-                const float vm = sm.vs_max[grp];
-                uint32_t pa[kAttnKeys / 16][4];
-#pragma unroll
-                for (int ks = 0; ks < kAttnKeys / 16; ++ks)
-                    ldsm_x4(pa[ks], &sm.p[grp][lane & 15][ks * 16 + (lane >> 4) * 8]);
-#pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    float to[4] = {};
-#pragma unroll
-                    for (int ks = 0; ks < kAttnKeys / 16; ++ks) {
-                        uint32_t b0, b1;
-                        ldsm_x2_t(b0, b1, &sm.kv[ks * 16 + (lane & 15)][grp * 128 + wq * 32 + j * 8]);
-                        mma_f16(to, pa[ks], b0, b1);
-                    }
-                    o[j][0] = fmaf(to[0], vm, o[j][0] * a0);
-                    o[j][1] = fmaf(to[1], vm, o[j][1] * a0);
-                    o[j][2] = fmaf(to[2], vm, o[j][2] * a1);
-                    o[j][3] = fmaf(to[3], vm, o[j][3] * a1);
+                    uint32_t b0, b1;
+                    ldsm_x2_t(b0, b1, &sm.kv[ks * 16 + (lane & 15)][grp * 128 + wq * 32 + j * 8]);
+                    mma_bf16(o[j], pa, b0, b1);
                 }
             }
         }

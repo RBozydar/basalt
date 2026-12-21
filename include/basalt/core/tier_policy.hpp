@@ -24,8 +24,9 @@ inline bool count_use(uint16_t& uses, int threshold = kPromoteUses) {
     return true;
 }
 
-/// A miss that reaches the admission threshold stays eligible through a rejected claim.
-inline bool count_miss(uint16_t& uses, int threshold) {
+/// Smooth-heat misses stay eligible through a rejected claim; other tiers restart at the threshold.
+inline bool count_miss(uint16_t& uses, int threshold, bool saturate = false) {
+    if (!saturate) return count_use(uses, threshold);
     if (uses < threshold) ++uses;
     return uses >= threshold;
 }

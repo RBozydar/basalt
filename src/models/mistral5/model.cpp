@@ -13,6 +13,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/mapped_table.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/core/tier_policy.hpp"
@@ -109,9 +110,18 @@ Mistral5Model::~Mistral5Model() {
     tier_.reset();
     if (tier_rows_) cudaFreeHost(tier_rows_);
     if (dctx_host_) cudaFreeHost(dctx_host_);
+    free_vhead();
     for (void* p : dev_) cudaFree(p);
     if (embd_host_) cudaFreeHost(embd_host_);
     if (fd_ >= 0) platform::close_fd(fd_);
+}
+
+void Mistral5Model::free_vhead() {
+    core::OnDevice here(device_);
+    if (vhead_ws_) cudaFree(vhead_ws_);
+    if (head_vproxy_) cudaFree(head_vproxy_);
+    vhead_ws_ = nullptr;
+    head_vproxy_ = nullptr;
 }
 
 model::PeerHooks* Mistral5Model::peer() const { return tier_.get(); }
@@ -465,8 +475,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
                                                             " MiB, " + std::to_string(free_b >> 20) +
                                                             " MiB available; lower --max-context or use --kv int8")};
     ctx_ = want;
-    // Two-stage MXFP8 verify-head 2-bit proxy (allocated before open_tier only when at least 512 MiB remain for the
-    // expert tier above need + reserve, so --max-context is never refused and tight cards are never starved).
+    // The optional verify-head proxy leaves the context, reserve, and explicit expert placement untouched.
     {
         VheadProxyBudget vb;
         vb.head_supported = basalt::kernels::mx_vhead_supported((int) E, (int) V, 1);
@@ -474,23 +483,26 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         vb.need_bytes = need;
         vb.reserve_bytes = (uint64_t) reserve.mib * kMiB;
         vb.tier_headroom_bytes = 512ull * kMiB;
+        vb.explicit_tier_bytes = vhead_explicit_tier_bytes(req.expert_cache, req.diag_tier_vram,
+                                                         (int) pack_.experts.size(), g.n_expert, expert_slot(pack_.experts));
         vb.proxy_bytes = vb.head_supported ? basalt::kernels::mx_vproxy_bytes((int) E, V) : 0;
         vb.ws_bytes = vb.head_supported ? basalt::kernels::mx_vhead_scratch_bytes() : 0;
         if (vhead_proxy_fits(vb)) {
-            void* vp = device_buf(vb.proxy_bytes);
-            void* ws = vp ? device_buf(vb.ws_bytes) : nullptr;
-            if (vp && ws) {
-                head_vproxy_ = vp;
-                vhead_ws_ = ws;
+            if (cudaMalloc(&head_vproxy_, vb.proxy_bytes) == cudaSuccess &&
+                cudaMalloc(&vhead_ws_, vb.ws_bytes) == cudaSuccess) {
                 free_b -= vb.proxy_bytes + vb.ws_bytes;
                 basalt::log::info("basalt mistral5", "verify head: a 2-bit copy of its %lld rows, %.0f MiB",
                                   (long long) V, (double) vb.proxy_bytes / (double) kMiB);
             } else {
+                free_vhead();
                 cudaGetLastError();
             }
         }
     }
-    if (!open_tier(req, sz, reads, err)) return fail(err);
+    if (!open_tier(req, sz, reads, err)) {
+        free_vhead();
+        return fail(err);
+    }
     uint64_t on_card = 0;
     for (const core::ExpertTier::CardSlots& c : tier_->slots_by_card()) on_card += c.bytes;
     const int layers = (int) pack_.experts.size();
@@ -582,8 +594,12 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
 
 model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     std::string err;
+    const auto fail = [&](const std::string& why) {
+        free_vhead();
+        return model::Result{model::Status::Error, "mistral5: " + why};
+    };
     if (!tier_->attach(err) || !(experts_ = TierExperts::make(*this, *tier_, tier_rows_, err)))
-        return {model::Status::Error, "mistral5: " + err};
+        return fail(err);
     // With homes on the card nothing can be lent, so the KV growth keeps the prompt's room free beside them. Copies-only,
     // a prompt borrows the copies (PromptPath::begin) and the floor stays the tier's own. The staging counts the experts
     // the card holds no copy of now: copies beside the homes that a shrink drops free far more than their staging takes
@@ -605,34 +621,35 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     (void) req;
     if (dmap_) {   // the head's rows are on the card now
         kernels::gather_rows(head_.w, (int64_t) mx8_bytes(1, head_.K), dmap_, dhead_.rows, const_cast<uint8_t*>(dhead_.w), nullptr);
-        if (cudaDeviceSynchronize() != cudaSuccess) return {model::Status::Error, "mistral5: the draft head's rows did not copy"};
+        if (cudaDeviceSynchronize() != cudaSuccess) return fail("the draft head's rows did not copy");
     }
     if (head_screen_) {   // the draft head is on the card now
         basalt::kernels::mx_screen_pack(draft_head().w, (int) pack_.geo.n_embd, draft_head().rows, head_screen_, nullptr);
-        if (cudaDeviceSynchronize() != cudaSuccess) return {model::Status::Error, "mistral5: the draft head's copy failed"};
+        if (cudaDeviceSynchronize() != cudaSuccess) return fail("the draft head's copy failed");
     }
     if (head_vproxy_ && vhead_ws_) {
         if (cudaMemset(vhead_ws_, 0, basalt::kernels::mx_vhead_scratch_bytes()) != cudaSuccess) {
+            free_vhead();
             cudaGetLastError();
-            head_vproxy_ = nullptr;
-            vhead_ws_ = nullptr;
         } else {
             basalt::kernels::mx_vproxy_pack(head_.w, (int) pack_.geo.n_embd, head_.rows, head_vproxy_, nullptr);
             if (cudaDeviceSynchronize() != cudaSuccess) {
+                free_vhead();
                 cudaGetLastError();
-                head_vproxy_ = nullptr;
-                vhead_ws_ = nullptr;
             }
         }
     }
-    if (!shared_init(err)) return {model::Status::Error, "mistral5: " + err};
+    if (!shared_init(err)) return fail(err);
     for (int i = 0; i < slots_; ++i) {
         auto s = make_session(*this, err);
-        if (!s) return {model::Status::Error, "mistral5: " + err};
+        if (!s) return fail(err);
         sessions.push_back(std::move(s));
     }
     for (auto& x : sessions)
-        if (model::Result r = x->prepare(); !r.ok()) return r;
+        if (model::Result r = x->prepare(); !r.ok()) {
+            free_vhead();
+            return r;
+        }
     return {};
 }
 
